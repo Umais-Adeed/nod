@@ -795,7 +795,14 @@ export function createAgentRuntime(dependencies: {
             const delivery = output as ReplyDelivery;
             if (delivery.delivered && revision === requestRevision) finalDelivered = true;
           }
-          if (name === 'task' || name === 'share_file') taskRecorded = true;
+          if (
+            name === 'share_file' ||
+            (name === 'task' &&
+              ['finish', 'stop', 'update'].includes(
+                String((params as { action?: unknown } | null)?.action),
+              ))
+          )
+            taskRecorded = true;
           if (
             name === 'send_message' ||
             name === 'create_audio' ||
