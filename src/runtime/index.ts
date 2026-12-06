@@ -189,6 +189,7 @@ const handedOffTools = new Set([
   'react_to_message',
   'skills',
   'task',
+  'tool_search',
 ]);
 const dollars = (value: number) => `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
 const delimitedTools = new Set([
