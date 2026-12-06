@@ -420,6 +420,8 @@ function ChatComposer({
   );
 }
 
+const NEAR_BOTTOM = 24;
+
 export function Chat({
   ownerId,
   state,
@@ -2270,7 +2272,7 @@ export function Chat({
       ).some((dialog) => dialog.getClientRects().length)
     )
       return;
-    if (element.scrollHeight - element.scrollTop - element.clientHeight <= 2)
+    if (element.scrollHeight - element.scrollTop - element.clientHeight <= NEAR_BOTTOM)
       onReadLatest?.(threadId);
   }
   function updateAway() {
@@ -2289,9 +2291,9 @@ export function Chat({
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
     if (distance > 2 && returning.current) return;
     returning.current = false;
-    stickToBottom.current = distance <= 2;
+    stickToBottom.current = distance <= NEAR_BOTTOM;
     const since = Date.parse(allMessages.at(-1)?.createdAt ?? '') || Date.now();
-    setAway((current) => (distance <= 24 ? null : (current ?? { since })));
+    setAway((current) => (distance <= NEAR_BOTTOM ? null : (current ?? { since })));
     reportRead();
     loadHistoryNearTop();
   }
