@@ -2476,7 +2476,7 @@ export function createAgentBrowserComputer(options: {
         await followTabs(state, signal);
         const devtools = await inspector(state, signal);
         try {
-          return await devtools.copySelection();
+          return await devtools.copySelection(input.cut);
         } finally {
           devtools.close();
         }
