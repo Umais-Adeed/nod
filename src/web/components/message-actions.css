@@ -193,8 +193,8 @@
   cursor: default;
 }
 
-.chat-message-menu {
-  position: fixed;
+.action-menu-surface.chat-message-menu {
+  width: min(188px, calc(100vw - 16px));
 }
 
 @keyframes reaction-pin-in {
@@ -245,6 +245,10 @@
   .chat-page .message .message-row > .message-bubble.has-reaction {
     margin-bottom: 20px;
   }
+}
+
+.chat-page .message-retry {
+  margin-top: 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {

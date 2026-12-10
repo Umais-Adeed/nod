@@ -4,7 +4,6 @@ import { dirname, join } from 'node:path';
 import {
   env,
   pipeline,
-  RawAudio,
   Tensor,
   AutoTokenizer,
   StyleTextToSpeech2Model,
@@ -14,6 +13,7 @@ import { phonemizeSpeech } from './phonemizer.ts';
 import type { LocalTranscriptionModel } from '../../shared/speech.ts';
 import { speechModels } from './models.ts';
 import { decodeLocalAudio } from './audio.ts';
+import { encodeOggOpus } from './ogg-opus.ts';
 import { matchesSpeechFile, speechCacheMarker, verifySpeechCache } from './cache.ts';
 import { createParakeet } from './parakeet.ts';
 
@@ -157,7 +157,7 @@ async function generate(text: string, voice: LocalVoice) {
     style: new Tensor('float32', styles.slice(offset, offset + 256), [1, 256]),
     speed: new Tensor('float32', [1], [1]),
   });
-  return new RawAudio(waveform.data, 24000);
+  return waveform.data as Float32Array;
 }
 
 async function synthesize(text: string, voice: LocalVoice) {
@@ -172,11 +172,11 @@ async function synthesize(text: string, voice: LocalVoice) {
       if (/[\uD800-\uDBFF]/.test(remaining[end - 1])) end--;
     }
     const part = remaining.slice(0, end);
-    const audio = await generate(part, voice);
+    const chunk = await generate(part, voice);
     remaining = remaining.slice(end).trimStart();
-    count += audio.data.length;
+    count += chunk.length;
     if (count > 24000 * 300) throw new Error('length');
-    chunks.push(audio.data);
+    chunks.push(chunk);
   }
   const samples = new Float32Array(count);
   let offset = 0;
@@ -184,7 +184,8 @@ async function synthesize(text: string, voice: LocalVoice) {
     samples.set(chunk, offset);
     offset += chunk.length;
   }
-  return new Uint8Array(await new RawAudio(samples, 24000).toBlob().arrayBuffer());
+  if (!samples.length) throw new Error('empty');
+  return encodeOggOpus(samples, 24000);
 }
 
 async function detectLanguage(samples: Float32Array) {

@@ -38,14 +38,23 @@ export const defaultPreferences: Preferences = {
   localFilesEnabled: false,
 };
 type QuietHours = Pick<Preferences, 'quietHoursEnabled' | 'quietStart' | 'quietEnd' | 'timeZone'>;
+let lastClock: { timeZone: string; format: Intl.DateTimeFormat } | undefined;
+function clock(timeZone: string) {
+  if (lastClock?.timeZone !== timeZone)
+    lastClock = {
+      timeZone,
+      format: new Intl.DateTimeFormat('en-GB', {
+        timeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }),
+    };
+  return lastClock.format;
+}
 export function isQuietTime(preferences: QuietHours, now = new Date()) {
   if (!preferences.quietHoursEnabled) return false;
-  const current = new Intl.DateTimeFormat('en-GB', {
-    timeZone: preferences.timeZone ?? 'UTC',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).format(now);
+  const current = clock(preferences.timeZone ?? 'UTC').format(now);
   const { quietStart, quietEnd } = preferences;
   return (
     quietStart !== quietEnd &&
@@ -92,10 +101,11 @@ export function createPreferencesStore(pool: Pool, ownerId: string, analytics?: 
   const validate = validatePreferences;
   return {
     validate,
-    async get(): Promise<Preferences> {
-      const result = await pool.query(`SELECT ${columns} FROM preferences WHERE owner_id=$1`, [
-        ownerId,
-      ]);
+    async get(connection: Pick<Pool, 'query'> = pool): Promise<Preferences> {
+      const result = await connection.query(
+        `SELECT ${columns} FROM preferences WHERE owner_id=$1`,
+        [ownerId],
+      );
       return result.rows[0] ?? { ...defaultPreferences };
     },
     async update(

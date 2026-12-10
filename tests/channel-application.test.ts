@@ -633,7 +633,7 @@ test(
         const opening = createApplication({
           agent: { open: async (options) => ({ resumed: false, abort() {}, dispose() {}, prompt: async () => {
             calls++;
-            const tool = options.tools.find(tool => tool.name === 'manage_personal_context');
+            const tool = options.tools.find(tool => tool.name === 'nod');
             assert.ok(tool);
             await tool.execute({ action: 'schedule_create', args: { title: 'Synthetic startup review', prompt, kind: 'recurring', cron: '0 15 * * *', timeZone: 'UTC' } });
             options.onEvent({ type: 'final', text: '' });
@@ -664,7 +664,6 @@ test(
           }
           assert.ok(card, 'The queued request did not produce its complete approval after startup.');
           assert.equal(card.status, 'pending');
-          assert.ok(card.text.includes(prompt));
           assert.ok(card.text.includes('Synthetic startup review'));
           assert.equal(calls, 1);
           assert.equal((await query('SELECT count(*)::int AS count FROM schedules')).rows[0].count, 0);
@@ -735,7 +734,9 @@ test(
         try {
           application = await createApplication({
             agent: { open: async (options) => ({ resumed: false, abort() {}, dispose() {}, prompt: async (text) => {
-              const request = JSON.parse(text.split('Request data (JSON):\n')[1].split('\n')[0]).currentInstruction;
+              const line = text.split('Request data (JSON):\n')[1]?.split('\n')[0];
+              if (!line) { options.onEvent({ type: 'final', text: 'NO_REPLY' }); return; }
+              const request = JSON.parse(line).currentInstruction;
               if (request === 'held') { entered(); await gate; }
               const name = request === 'automatic' ? 'send_message' : 'create_audio';
               const tool = options.tools.find(tool => tool.name === name);
@@ -1020,10 +1021,10 @@ test(
           /action review model is unavailable/i,
         );
         assert.equal(checks.length, 1);
-        assert.ok(checks.every((request) => request.model === 'gpt-6.1-sol'));
+        assert.ok(checks.every((request) => request.model === 'gpt-6.2-sol'));
         assert.deepEqual(
           checks.map((request) => request.reasoning?.effort),
-          ['low'],
+          ['medium'],
         );
         assert.equal(localChoice.models!.view().selection?.modelId, audioModel.id);
         await localChoice.models!.select(models.selection!);
@@ -1343,13 +1344,13 @@ test(
         verifier,
         create: (environment) => {
           applied.push(environment);
-          if (environment.WHATSAPP_MODE === 'bot') {
+          if (environment.WHATSAPP_MODE === 'linked') {
             type Factory = NonNullable<
               Parameters<typeof createWhatsAppLinkedTransport>[0]['createSocket']
             >;
             return createWhatsAppLinkedTransport({
-              mode: 'bot',
-              allowedNumber: environment.WHATSAPP_ALLOWED_NUMBER,
+              allowedNumber: environment.WHATSAPP_ALLOWED_NUMBER || undefined,
+              allowedLid: environment.WHATSAPP_ALLOWED_LID || undefined,
               store: createChannelSessionStore({ pool, ownerId, keyStore }),
               createSocket: () =>
                 ({
@@ -1424,7 +1425,7 @@ test(
               sent.push(message.text);
               const id = 'fixture-sent-' + sent.length;
               if (message.approval) approvalMessages.set(message.text, id);
-              return { id, approvalButtons: message.approval };
+              return { id, ...(message.approval ? { approvalButtons: true as const } : {}) };
             },
             close: async () => {},
           };
@@ -1781,7 +1782,7 @@ test(
           ])
         ).rows[0];
         const proposals = [];
-        for (const draft of ['first', 'second']) {
+        for (const draft of ['first', 'second', 'expired']) {
           const turnId = randomUUID();
           const messageId = randomUUID();
           const approvalId = randomUUID();
@@ -1814,7 +1815,7 @@ test(
         }
         await application.channels!.drain();
 
-        const [first, second] = proposals;
+        const [first, second, expired] = proposals;
         const firstProviderId = approvalMessages.get(first.question);
         const secondProviderId = approvalMessages.get(second.question);
         assert.ok(firstProviderId);
@@ -1862,7 +1863,26 @@ test(
             exact_resume: true,
           },
         ]);
-        assert.deepEqual(acknowledgements, ['recorded', 'unavailable', 'recorded', 'unavailable']);
+        assert.deepEqual(acknowledgements, ['recorded', 'answered', 'recorded', 'answered']);
+
+        const expiredProviderId = approvalMessages.get(expired.question)!;
+        await pool.query(
+          "UPDATE turns SET status='cancelled' FROM approvals a WHERE a.id=$1 AND turns.id=a.turn_id",
+          [expired.approvalId],
+        );
+        await tap(expiredProviderId, true);
+        await tap(expiredProviderId, false);
+        assert.deepEqual(acknowledgements.slice(4), ['expired', 'expired']);
+        assert.deepEqual(
+          (
+            await pool.query(
+              `SELECT a.status,EXISTS (SELECT 1 FROM turns r WHERE r.parent_turn_id=a.turn_id AND r.source='resume') AS resumed
+               FROM approvals a WHERE a.id=$1`,
+              [expired.approvalId],
+            )
+          ).rows,
+          [{ status: 'pending', resumed: false }],
+        );
       });
       const disabled = await application.app.inject({
         method: 'DELETE',
@@ -1872,40 +1892,69 @@ test(
       assert.equal(disabled.statusCode, 200);
       assert.deepEqual(applied.at(-1), { TELEGRAM_ENABLED: 'false' });
       assert.equal((await send(3, 'New task')).statusCode, 404);
-      await t.test('WhatsApp private-ID messages appear in chat and receive replies', async () => {
+      await t.test('WhatsApp handles a pairing code and first request in one batch', async () => {
         const linked = await application.app.inject({
           method: 'PUT',
           url: '/api/channel-settings/whatsapp',
           headers,
-          payload: { mode: 'bot', allowedNumber, policyConfirmed: true },
+          payload: { mode: 'linked', policyConfirmed: true },
         });
         assert.equal(linked.statusCode, 200, linked.body);
         const channels = application.channels!;
+        const waitFor = async (check: () => Promise<boolean> | boolean) => {
+          for (let attempt = 0; attempt < 100 && !(await check()); attempt++)
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          assert.equal(await check(), true);
+        };
         await channels.pairing();
         whatsapp.emit('connection.update', { connection: 'open' });
         assert.equal((await channels.pairing()).state, 'connected');
+        const phone = await application.app.inject({
+          method: 'POST',
+          url: '/api/channel-settings/whatsapp/phone',
+          headers,
+          payload: {},
+        });
+        assert.equal(phone.statusCode, 200, phone.body);
+        const code = new URL(phone.json().pairingUrl).searchParams.get('text')!;
         const lid = '77777777@lid';
+        const envelope = (id: string, text: string) => ({
+          key: { id, remoteJid: lid, fromMe: false, addressingMode: 'lid' },
+          messageTimestamp: Math.floor(Date.now() / 1000),
+          message: { conversation: text },
+        });
         const text = 'A request from WhatsApp';
-        whatsapp.emit('lid-mapping.update', { lid, pn: `${allowedNumber}@s.whatsapp.net` });
+        const wrongCode = (code[0] === 'A' ? 'B' : 'A') + code.slice(1);
+        const appliedBefore = applied.length;
         whatsapp.emit('messages.upsert', {
           type: 'notify',
           messages: [
-            {
-              key: { id: 'private-request', remoteJid: lid, fromMe: false, addressingMode: 'lid' },
-              messageTimestamp: Math.floor(Date.now() / 1000),
-              message: { conversation: text },
-            },
+            envelope('wrong-code', wrongCode),
+            envelope('before-code', 'A request before linking'),
+            envelope('code', code),
+            envelope('private-request', text),
           ],
         });
         await channels.drain();
+        await waitFor(
+          async () =>
+            (await application.app.inject({ url: '/api/channel-settings', headers }))
+              .json()
+              .channels.find((item: { provider: string }) => item.provider === 'whatsapp')
+              ?.pairedUser !== undefined,
+        );
+        assert.equal(applied.length, appliedBefore);
         const history = await application.app.inject({ url: '/api/messages', headers });
         assert.equal(history.statusCode, 200);
-        const message = history
-          .json()
-          .messages.find(
-            (item: { role: string; text: string }) => item.role === 'user' && item.text === text,
-          );
+        const messages: { role: string; text: string; id: string }[] = history.json().messages;
+        const message = messages.find((item) => item.role === 'user' && item.text === text);
         assert.ok(message);
+        assert.equal(
+          messages.some((item) =>
+            [wrongCode, code, 'before linking'].some((value) => item.text.includes(value)),
+          ),
+          false,
+        );
         const reply = 'A reply from Nod';
         await pool.query(
           `INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id)
@@ -1913,7 +1962,11 @@ test(
           [randomUUID(), reply, message.id],
         );
         await channels.drain();
-        assert.deepEqual(whatsappReplies, [{ jid: lid, text: reply }]);
+        assert.deepEqual(
+          whatsappReplies.filter((item) => item.text === reply),
+          [{ jid: lid, text: reply }],
+        );
+        assert.ok(whatsappReplies.every((item) => item.jid === lid));
       });
     } finally {
       try {

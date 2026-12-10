@@ -1,21 +1,38 @@
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { Menu } from '@base-ui/react/menu';
+import { Popover } from '@base-ui/react/popover';
+import { TaskMark } from './task-mark';
 import { createPortal } from 'react-dom';
 import { Copy, Check, CornerUpLeft, Ellipsis, SmilePlus } from './icons';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
-import { splitQuestion } from '../../shared/answer-choices';
+import { choiceAnswerText, splitQuestion } from '../../shared/answer-choices';
 import type { Activity, Message } from '../../shared/contracts';
+import { describeModelFailure, modelFailureAlternative } from '../../shared/model-quota';
+import { ModelFailureCard, type ModelRecovery } from './model-failure';
 import { LiveLine } from './live-line';
 import { reactionEmoji } from '../../shared/emoji';
 import {
+  presentationChoices,
   presentationImages,
   presentationSchema,
   presentationText,
+  scheduleRunText,
 } from '../../shared/presentation';
-import { Button, Checkbox, Loading, Notice } from './ui';
-import { ActionMenuItem, ActionMenuSurface, actionMenuTabTarget } from './action-menu';
+import { Button, Loading, Notice, PopoverPositioner, PopoverRoot } from './ui';
+import { ActionMenuItem, ActionMenuPopup, focusMenuItem, useActionMenu } from './action-menu';
 import { errorMessage, post } from '../lib/api';
 import {
   analyticsForCurrentSession,
@@ -30,6 +47,7 @@ import {
 } from '../lib/message-links';
 import {
   rehypeDropBlankMessage,
+  rehypeTextDirection,
   rehypeLocalLinks,
   rehypeMessageBreaks,
   remarkLinkDestinations,
@@ -37,19 +55,35 @@ import {
 import { nextReaction, reactionName } from '../lib/reactions';
 import { SetupActions } from './setup-link';
 import { TelegramChatLink, useTelegramChatUrl } from './telegram-chat-link';
-import { BrowserHandoff } from './browser-handoff';
 import { MessageAttachments } from './attachment-card';
+
+const BrowserHandoff = lazy(() =>
+  import('./browser-handoff').then((m) => ({ default: m.BrowserHandoff })),
+);
 import { AudioPlayer } from './audio-player';
 import { AnswerChoices, ChoiceAnswer, type AnswerChoicesProps } from './answer-choices';
 import { ApprovalCard, ApprovalChoiceCard, ApprovalFields, CodeRequestCard } from './action-card';
-import { MessageLinkTooltip } from './message-link-tooltip';
+import {
+  MessageExternalLink,
+  MessageLinkTooltip,
+  useMessageLinkPreview,
+} from './message-link-tooltip';
 import { Tooltip } from './tooltip';
 import type { ImagePreview } from './attachment-images';
 import { MessagePresentation } from './message-presentation';
-import { BugReportCard } from './bug-report-card';
-import { ScheduleRunTrack } from './schedule-run';
+import { CardPickContext, type CardPick } from './card-pick-context';
 import { formatFullDateTime, formatTime, useDateFormat } from '../lib/date-format';
 import { copyContent, selectedText } from '../lib/clipboard';
+
+const BugReportCard = lazy(() =>
+  import('./bug-report-card').then((m) => ({ default: m.BugReportCard })),
+);
+const BugReportNotice = lazy(() =>
+  import('./bug-report-card').then((m) => ({ default: m.BugReportNotice })),
+);
+const ScheduleRunTrack = lazy(() =>
+  import('./schedule-run').then((m) => ({ default: m.ScheduleRunTrack })),
+);
 
 function CopyBlock({ children, table = false }: { children: React.ReactNode; table?: boolean }) {
   const content = useRef<HTMLDivElement>(null);
@@ -110,7 +144,53 @@ function QuoteBlock({ children }: { children?: React.ReactNode }) {
   return <span> {children} </span>;
 }
 
-export function MessageQuote({
+const quoteRemarkPlugins = [remarkGfm];
+const quoteRehypePlugins: NonNullable<Parameters<typeof Markdown>[0]['rehypePlugins']> = [
+  rehypeRaw,
+  rehypeMessageBreaks,
+  [rehypeSanitize, messageSchema],
+];
+const quoteAllowedElements = [
+  'p',
+  'div',
+  'blockquote',
+  'pre',
+  'li',
+  'td',
+  'th',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'strong',
+  'em',
+  'del',
+  'code',
+  'u',
+  'br',
+  'img',
+];
+const QuoteImage = ({ alt }: { alt?: string }) => <span>{alt || 'Image'}</span>;
+const quoteComponents = {
+  p: QuoteBlock,
+  div: QuoteBlock,
+  blockquote: QuoteBlock,
+  pre: QuoteBlock,
+  li: QuoteBlock,
+  td: QuoteBlock,
+  th: QuoteBlock,
+  h1: QuoteBlock,
+  h2: QuoteBlock,
+  h3: QuoteBlock,
+  h4: QuoteBlock,
+  h5: QuoteBlock,
+  h6: QuoteBlock,
+  img: QuoteImage,
+};
+
+export const MessageQuote = memo(function MessageQuote({
   message,
   composing = false,
 }: {
@@ -128,6 +208,7 @@ export function MessageQuote({
           )
         }
       >
+        {!composing && <CornerUpLeft className="message-reply-icon" size={14} />}
         <strong>
           {composing ? 'Replying to ' : ''}
           {message.role === 'assistant' ? 'Nod' : composing ? 'yourself' : 'You'}
@@ -140,47 +221,11 @@ export function MessageQuote({
             message.text
           ) : (
             <Markdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeRaw, rehypeMessageBreaks, [rehypeSanitize, messageSchema]]}
-              allowedElements={[
-                'p',
-                'div',
-                'blockquote',
-                'pre',
-                'li',
-                'td',
-                'th',
-                'h1',
-                'h2',
-                'h3',
-                'h4',
-                'h5',
-                'h6',
-                'strong',
-                'em',
-                'del',
-                'code',
-                'u',
-                'br',
-                'img',
-              ]}
+              remarkPlugins={quoteRemarkPlugins}
+              rehypePlugins={quoteRehypePlugins}
+              allowedElements={quoteAllowedElements}
               unwrapDisallowed
-              components={{
-                p: QuoteBlock,
-                div: QuoteBlock,
-                blockquote: QuoteBlock,
-                pre: QuoteBlock,
-                li: QuoteBlock,
-                td: QuoteBlock,
-                th: QuoteBlock,
-                h1: QuoteBlock,
-                h2: QuoteBlock,
-                h3: QuoteBlock,
-                h4: QuoteBlock,
-                h5: QuoteBlock,
-                h6: QuoteBlock,
-                img: ({ alt }) => <span>{alt || 'Image'}</span>,
-              }}
+              components={quoteComponents}
             >
               {message.text || 'Attachment'}
             </Markdown>
@@ -189,7 +234,7 @@ export function MessageQuote({
       </button>
     </Tooltip>
   );
-}
+});
 
 export const MessageText = memo(function MessageText({
   text,
@@ -204,7 +249,8 @@ export const MessageText = memo(function MessageText({
   handoffPaused?: boolean;
   handoffTurnId?: string;
 }) {
-  const content = useRef<HTMLDivElement>(null);
+  const preview = useMessageLinkPreview();
+  const [kept, setKept] = useState(false);
   const telegramUrl = useTelegramChatUrl(text);
   const origin = typeof window === 'undefined' ? 'http://localhost:4310' : window.location.origin;
   const actions = messageSetupLinks(text, origin);
@@ -213,7 +259,7 @@ export const MessageText = memo(function MessageText({
     Boolean(connectedAppIds?.has(href.slice('/apps?connect='.length)));
   return (
     <>
-      <div className="message-text" ref={content}>
+      <div className="message-text">
         <Markdown
           remarkPlugins={[remarkGfm, remarkLinkDestinations]}
           rehypePlugins={[
@@ -221,6 +267,7 @@ export const MessageText = memo(function MessageText({
             rehypeMessageBreaks,
             rehypeLocalLinks,
             [rehypeSanitize, messageSchema],
+            rehypeTextDirection,
             rehypeDropBlankMessage,
           ]}
           components={{
@@ -240,31 +287,33 @@ export const MessageText = memo(function MessageText({
               if (href === telegramUrl) return <TelegramChatLink href={telegramUrl} />;
               const linkText = messageLinkText(node?.children ?? []);
               const setup = setupLink(link, linkText);
-              if (setup && actions.some((action) => action.href === setup.href))
-                return (
-                  <strong className="setup-phrase">
-                    {linkText.trim() && !linkText.includes(setup.href) ? children : setup.label}
-                  </strong>
-                );
-              return (
-                <a
-                  href={link.kind === 'external' ? href : link.href}
-                  target={
-                    link.kind === 'navigation' ||
-                    setup?.href.startsWith('/apps?connect=') ||
-                    link.href.startsWith('/e2e/connect/')
-                      ? undefined
-                      : '_blank'
-                  }
-                  rel={
-                    setup?.setup === 'vault' &&
-                    /^\/(?:vault|credentials)\/[A-Za-z0-9_-]+\/?$/.test(link.href)
-                      ? 'opener'
-                      : 'noopener noreferrer'
-                  }
-                  referrerPolicy="no-referrer"
-                >
-                  {setup ? setup.label : children}
+              if (setup && actions.some((action) => action.href === setup.href)) {
+                const phrase = linkText.trim().replace(/\s+/g, ' ');
+                const bare = !phrase || phrase.includes(setup.href);
+                if (!connected(setup.href) && (bare || phrase === setup.label)) return null;
+                return <strong className="setup-phrase">{bare ? setup.label : children}</strong>;
+              }
+              const anchor = {
+                target:
+                  link.kind === 'navigation' ||
+                  setup?.href.startsWith('/apps?connect=') ||
+                  link.href.startsWith('/e2e/connect/')
+                    ? undefined
+                    : '_blank',
+                rel:
+                  setup?.setup === 'vault' && link.href.startsWith('/payments/')
+                    ? 'opener'
+                    : 'noopener noreferrer',
+                referrerPolicy: 'no-referrer',
+              } as const;
+              const label = setup ? setup.label : children;
+              return link.kind === 'external' && href ? (
+                <MessageExternalLink preview={preview} href={href} {...anchor}>
+                  {label}
+                </MessageExternalLink>
+              ) : (
+                <a href={link.href} {...anchor}>
+                  {label}
                 </a>
               );
             },
@@ -274,36 +323,78 @@ export const MessageText = memo(function MessageText({
               ) : (
                 <span>{alt || 'Image'}</span>
               ),
-            input: ({ checked }) => <Checkbox checked={checked ?? false} readOnly disabled />,
+            input: ({ checked }) => (
+              <input
+                type="checkbox"
+                className="message-task-checkbox"
+                checked={checked ?? false}
+                readOnly
+                disabled
+              />
+            ),
           }}
         >
           {text}
         </Markdown>
         <SetupActions actions={actions.filter((action) => !connected(action.href))} />
-        {handoff && handoffTurnId && (
-          <BrowserHandoff key={handoffTurnId} turnId={handoffTurnId} paused={handoffPaused} />
+        {(handoff || kept) && handoffTurnId && (
+          <Suspense fallback={null}>
+            <BrowserHandoff
+              key={handoffTurnId}
+              turnId={handoffTurnId}
+              paused={handoffPaused}
+              onKeep={setKept}
+            />
+          </Suspense>
         )}
       </div>
-      <MessageLinkTooltip content={content} text={text} />
+      <MessageLinkTooltip preview={preview} />
     </>
   );
 });
 
 type MessagePanel =
-  | { kind: 'menu'; point?: { x: number; y: number }; compact: boolean }
-  | { kind: 'reactions'; expanded: boolean; fromMenu?: boolean; point?: { x: number; y: number } };
+  | { kind: 'menu'; anchor?: PointAnchor; compact: boolean }
+  | {
+      kind: 'reactions';
+      expanded: boolean;
+      keyboard: boolean;
+      fromMenu?: boolean;
+      anchor?: PointAnchor;
+    };
+type PointAnchor = ReturnType<typeof pointAnchor>;
+
+function pointAnchor(element: HTMLElement, point: { x: number; y: number }) {
+  const start = element.getBoundingClientRect();
+  const offset = { x: point.x - start.left, y: point.y - start.top };
+  return {
+    contextElement: element,
+    getBoundingClientRect() {
+      const box = element.getBoundingClientRect();
+      const x = box.left + offset.x;
+      const y = box.top + offset.y;
+      return { x, y, left: x, top: y, right: x, bottom: y, width: 0, height: 0 };
+    },
+  };
+}
 
 export interface MessageWork {
   title: string;
   status: 'needs_you' | 'working' | 'idle';
+  done?: boolean;
   live?: Activity;
   onOpen?(): void;
 }
 
-function WorkLabel({ work }: { work: MessageWork }) {
+export function WorkLabel({ work, mark = true }: { work: MessageWork; mark?: boolean }) {
   const content = (
     <>
-      {work.status !== 'idle' && <span className="message-work-dot" aria-hidden="true" />}
+      {mark &&
+        (work.status !== 'idle' ? (
+          <TaskMark status={work.status} size={22} />
+        ) : (
+          work.done && <TaskMark status="done" size={22} />
+        ))}
       <span className="message-work-title">{work.title}</span>
       {work.status === 'working' && (
         <span className="message-work-step">
@@ -330,7 +421,7 @@ function WorkLabel({ work }: { work: MessageWork }) {
   );
 }
 
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
   pendingAudio,
   connectedAppIds,
@@ -338,26 +429,42 @@ export function MessageBubble({
   streaming = false,
   arriving = false,
   onReply,
+  onRetry,
+  modelRecovery,
   onAnswer,
+  onDismiss,
   answersDisabled,
   onApprove,
+  onStopTask,
+  taskStopped,
   codeRequest,
   handoff,
   handoffPaused,
   work,
+  task,
+  onChoose,
+  chosenText,
 }: {
   message: Message;
+  onChoose?(text: string): Promise<boolean>;
+  chosenText?: string;
   work?: MessageWork;
+  task?: ReactNode;
   pendingAudio?: ImagePreview;
   connectedAppIds?: ReadonlySet<string>;
   grouped?: boolean;
   streaming?: boolean;
   arriving?: boolean;
   onReply?(quote?: string): void;
+  onRetry?(): void;
+  modelRecovery?: ModelRecovery;
   onAnswer?: AnswerChoicesProps['onAnswer'];
+  onDismiss?(): Promise<boolean>;
   answersDisabled?: boolean;
   onApprove?(approved: boolean, label: string): Promise<boolean | 'unavailable'>;
-  codeRequest?: 'otp' | 'payment';
+  onStopTask?(): Promise<void>;
+  taskStopped?: boolean;
+  codeRequest?: boolean;
   handoff?: boolean;
   handoffPaused?: boolean;
 }) {
@@ -370,6 +477,12 @@ export function MessageBubble({
     (message.role === 'user' ? message.displayText : undefined) ??
     message.audioCaption ??
     message.text;
+  const hasCardChoices = Boolean(
+    message.role === 'assistant' &&
+    !streaming &&
+    message.answerChoices &&
+    (message.presentation?.type === 'items' || message.presentation?.type === 'compare'),
+  );
   const card =
     message.role !== 'assistant' || streaming
       ? null
@@ -377,14 +490,28 @@ export function MessageBubble({
         ? 'approval'
         : !message.answerChoices
           ? null
-          : message.answerChoicesPending
-            ? onAnswer
-              ? 'choices'
-              : null
-            : message.choiceAnswer
-              ? 'answered'
-              : null;
+          : hasCardChoices
+            ? null
+            : message.answerChoicesPending
+              ? onAnswer
+                ? 'choices'
+                : null
+              : message.choiceAnswer
+                ? 'answered'
+                : null;
+  const outsideCard =
+    message.role === 'assistant' &&
+    !streaming &&
+    (message.presentation?.type === 'items' ||
+      message.presentation?.type === 'schedule' ||
+      message.presentation?.type === 'facts' ||
+      message.presentation?.type === 'compare' ||
+      message.presentation?.type === 'draft');
   const cardText = card ? splitQuestion(visibleText) : null;
+  const shownText =
+    message.role === 'assistant' && message.approval?.fields && message.approval.cardQuestion
+      ? message.approval.cardQuestion
+      : visibleText;
   const cardTitle = cardText && (
     <MessageText text={cardText.question} connectedAppIds={connectedAppIds} />
   );
@@ -395,7 +522,185 @@ export function MessageBubble({
     message.replyTo && !(message.role === 'assistant' && message.replyTo.role === 'assistant')
       ? message.replyTo
       : null;
+  const hasBubbleText = Boolean(
+    visibleReply ||
+    cardText?.lead ||
+    pendingAudio ||
+    (message.role === 'user' && message.attachments.length > 0) ||
+    card ||
+    shownText ||
+    (message.role === 'assistant' &&
+      !streaming &&
+      message.presentation &&
+      !outsideCard &&
+      message.presentation.type !== 'apps' &&
+      message.presentation.type !== 'schedule-run') ||
+    (message.role === 'assistant' &&
+      message.attachments.some(
+        (attachment) =>
+          !message.presentation ||
+          !presentationImages(message.presentation).some(
+            (image) => image.artifactId === attachment.id,
+          ),
+      )),
+  );
+  const cardInRow = outsideCard && !hasBubbleText;
+  const hasBubbleContent = hasBubbleText || cardInRow;
   const [error, setError] = useState('');
+  const [picked, setPicked] = useState<number[]>([]);
+  const [written, setWritten] = useState('');
+  const [sending, setSending] = useState(false);
+  const [gone, setGone] = useState(false);
+  const pickOptions = hasCardChoices ? message.answerChoices?.options : undefined;
+  const multiple = hasCardChoices && message.answerChoices?.multiple === true;
+  const answeredIds = hasCardChoices ? message.choiceAnswer?.choiceIds : undefined;
+  const openChoices =
+    !pickOptions && onChoose && message.role === 'assistant' && !streaming && message.presentation
+      ? presentationChoices(message.presentation).map((choice, index) => ({
+          ...choice,
+          id: String(index),
+        }))
+      : [];
+  const openChosen = openChoices.findIndex(
+    (choice) => chosenText !== undefined && choiceAnswerText([choice]) === chosenText,
+  );
+  const openAnswered = chosenText !== undefined;
+  const interactionClosed = Boolean(
+    hasCardChoices &&
+    message.interaction &&
+    (message.interaction.status === 'expired' ||
+      message.interaction.status === 'superseded' ||
+      message.interaction.status === 'cancelled'),
+  );
+  const interactionSelected = hasCardChoices ? message.interaction?.selectedOptionIds : undefined;
+  const effectiveAnsweredIds = answeredIds ?? interactionSelected;
+  const pickChoices = openChoices.length ? openChoices : (pickOptions ?? []);
+  const answered = openChoices.length
+    ? openChosen >= 0
+      ? [openChosen]
+      : []
+    : pickOptions && effectiveAnsweredIds
+      ? pickOptions.flatMap((option, index) =>
+          effectiveAnsweredIds.includes(option.id) ? [index] : [],
+        )
+      : [];
+  const pickedChoices = picked.map((index) => pickChoices[index]!);
+  const cardPickClosed =
+    gone ||
+    interactionClosed ||
+    (!openChoices.length &&
+      hasCardChoices &&
+      !message.answerChoicesPending &&
+      !message.choiceAnswer &&
+      !sending);
+  const cardPickSent =
+    answered.length > 0 ||
+    openAnswered ||
+    (hasCardChoices &&
+      (Boolean(message.choiceAnswer) ||
+        message.interaction?.status === 'selected' ||
+        message.interaction?.status === 'fulfilled'));
+  const cardPick: CardPick | null =
+    pickChoices.length && (!cardPickClosed || cardPickSent)
+      ? {
+          chosen: answered.length ? answered : picked,
+          written,
+          multiple,
+          sent: cardPickSent,
+          disabled: openChoices.length
+            ? answersDisabled === true || sending || openAnswered
+            : gone ||
+              interactionClosed ||
+              !message.answerChoicesPending ||
+              !onAnswer ||
+              answersDisabled === true ||
+              sending,
+          choose(index) {
+            if (sending || openAnswered) return;
+            setPicked((current) =>
+              !multiple
+                ? [index]
+                : current.includes(index)
+                  ? current.filter((value) => value !== index)
+                  : [...current, index].sort((a, b) => a - b),
+            );
+            if (!multiple) setWritten('');
+            setError('');
+          },
+          write(next) {
+            if (sending || openAnswered) return;
+            setWritten(next);
+            if (!multiple && next.trim()) setPicked([]);
+            setError('');
+          },
+          send(fallback) {
+            if (sending || openAnswered || gone) return;
+            const note = (written.trim() || fallback?.trim() || '').trim();
+            const chosen = multiple || !note ? pickedChoices : [];
+            if (!note && !chosen.length) return;
+            const text = [choiceAnswerText(chosen), note].filter(Boolean).join('\n');
+            const choiceIds = chosen.map((choice) => choice.id);
+            const outcome = openChoices.length
+              ? onChoose?.(text)
+              : onAnswer?.(
+                  text,
+                  !choiceIds.length
+                    ? { custom: true }
+                    : note
+                      ? { choiceIds, custom: true }
+                      : { choiceIds },
+                );
+            if (!outcome) return;
+            setSending(true);
+            setError('');
+            void outcome.then(
+              (result) => {
+                setSending(false);
+                if (result === true) {
+                  setWritten('');
+                  if (!chosen.length) setPicked([]);
+                } else if (result === 'unavailable') {
+                  setGone(true);
+                  setError('This choice is no longer available.');
+                } else if (result === false) {
+                  setError('Your choice could not be sent. Try again.');
+                }
+              },
+              (cause) => {
+                setSending(false);
+                setError(errorMessage(cause));
+              },
+            );
+          },
+          skip() {
+            if (sending || openAnswered || gone) return;
+            if (!onDismiss) {
+              setGone(true);
+              setWritten('');
+              setPicked([]);
+              return;
+            }
+            setSending(true);
+            setError('');
+            void onDismiss().then(
+              (ok) => {
+                setSending(false);
+                if (ok) {
+                  setGone(true);
+                  setWritten('');
+                  setPicked([]);
+                } else {
+                  setError('Could not dismiss this prompt. Try again.');
+                }
+              },
+              (cause) => {
+                setSending(false);
+                setError(errorMessage(cause));
+              },
+            );
+          },
+        }
+      : null;
   const [copied, setCopied] = useState(false);
   const [quote, setQuote] = useState('');
   const [quotePoint, setQuotePoint] = useState({ left: 0, top: 0 });
@@ -445,12 +750,12 @@ export function MessageBubble({
   const [reacting, setReacting] = useState(false);
   const [selectedName, setSelectedName] = useState('');
   const [panel, setPanel] = useState<MessagePanel | null>(null);
-  const [position, setPosition] = useState({ left: 8, top: 8, width: 180, maxHeight: 360 });
   const articleElement = useRef<HTMLElement>(null);
   const messageBody = useRef<HTMLDivElement>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const pickerTrigger = useRef<HTMLButtonElement>(null);
-  const panelElement = useRef<HTMLDivElement>(null);
+  const switchingPanel = useRef(false);
+  const reactionFocus = useRef<HTMLElement | null>(null);
   const copyTimeout = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hold = useRef<{
     timer: ReturnType<typeof setTimeout>;
@@ -459,27 +764,63 @@ export function MessageBubble({
     y: number;
   } | null>(null);
   const canOpenMenu = !streaming && Boolean(onReply || canCopy || message.role === 'assistant');
-  function cancelHold() {
+  const holdListeners = useRef(false);
+  const cancelHold = useCallback(() => {
     if (hold.current) clearTimeout(hold.current.timer);
     hold.current = null;
-  }
+    if (!holdListeners.current) return;
+    holdListeners.current = false;
+    document.removeEventListener('scroll', cancelHold, true);
+    document.removeEventListener('pointerup', cancelHold);
+    document.removeEventListener('pointercancel', cancelHold);
+    window.removeEventListener('blur', cancelHold);
+  }, []);
+  const attachHoldListeners = useCallback(() => {
+    if (holdListeners.current) return;
+    holdListeners.current = true;
+    document.addEventListener('scroll', cancelHold, true);
+    document.addEventListener('pointerup', cancelHold);
+    document.addEventListener('pointercancel', cancelHold);
+    window.addEventListener('blur', cancelHold);
+  }, [cancelHold]);
   function openMenu(point?: { x: number; y: number }) {
     cancelHold();
+    const body = messageBody.current;
+    switchingPanel.current = false;
     setPanel({
       kind: 'menu',
-      point,
+      anchor: body && point ? pointAnchor(body, point) : undefined,
       compact:
-        Boolean(messageBody.current) &&
-        getComputedStyle(messageBody.current!)
-          .getPropertyValue('--compact-message-actions')
-          .trim() === '1',
+        Boolean(body) &&
+        getComputedStyle(body!).getPropertyValue('--compact-message-actions').trim() === '1',
     });
   }
-  function panelTrigger() {
-    return panel?.kind === 'menu' || (panel?.kind === 'reactions' && panel.fromMenu)
-      ? menuTrigger.current
-      : pickerTrigger.current;
+  function openReactions(fromMenu: boolean, keyboard: boolean) {
+    const body = messageBody.current;
+    const menuBox = menu.popup.ref.current?.getBoundingClientRect();
+    switchingPanel.current = fromMenu;
+    reactionFocus.current = fromMenu ? menuTrigger.current : pickerTrigger.current;
+    setPanel({
+      kind: 'reactions',
+      expanded: false,
+      keyboard,
+      fromMenu,
+      anchor:
+        fromMenu && body && menuBox
+          ? pointAnchor(body, { x: menuBox.left, y: menuBox.top })
+          : undefined,
+    });
   }
+  const menu = useActionMenu({
+    open: panel?.kind === 'menu',
+    onOpenChange(next) {
+      if (!next) setPanel((current) => (current?.kind === 'menu' ? null : current));
+    },
+    control: () => menuTrigger.current,
+    restoreFocus: () => !switchingPanel.current,
+    onOpened: (popup) =>
+      focusMenuItem(popup.querySelector<HTMLElement>('[role^="menuitem"]:not([data-disabled])')),
+  });
   const agentReaction =
     message.role === 'user'
       ? reactionEmoji(message.reactions?.find((item) => item.actor === 'assistant')?.reaction ?? '')
@@ -502,122 +843,7 @@ export function MessageBubble({
     },
     [],
   );
-  useEffect(() => {
-    document.addEventListener('scroll', cancelHold, true);
-    document.addEventListener('pointerup', cancelHold);
-    document.addEventListener('pointercancel', cancelHold);
-    window.addEventListener('blur', cancelHold);
-    return () => {
-      cancelHold();
-      document.removeEventListener('scroll', cancelHold, true);
-      document.removeEventListener('pointerup', cancelHold);
-      document.removeEventListener('pointercancel', cancelHold);
-      window.removeEventListener('blur', cancelHold);
-    };
-  }, []);
-  useLayoutEffect(() => {
-    if (!panel || !panelElement.current) return;
-    const element = panelElement.current;
-    const place = () => {
-      const trigger = panelTrigger();
-      if (!trigger) return;
-      const bounds = trigger.getBoundingClientRect();
-      let next;
-      if (panel.kind === 'menu') {
-        const point = panel.point ?? { x: bounds.left, y: bounds.bottom };
-        next = {
-          left: Math.max(8, Math.min(point.x, window.innerWidth - element.offsetWidth - 8)),
-          top: Math.max(8, Math.min(point.y, window.innerHeight - element.offsetHeight - 8)),
-          width: Math.min(188, window.innerWidth - 16),
-          maxHeight: window.innerHeight - 16,
-        };
-      } else {
-        const width = Math.min(panel.expanded ? 328 : 312, window.innerWidth - 16);
-        const bottom = panel.point?.y ?? bounds.bottom;
-        const top = panel.point?.y ?? bounds.top;
-        const below = window.innerHeight - bottom - 12;
-        const above = top - 12;
-        const desired = panel.expanded ? 360 : element.offsetHeight;
-        const down = below >= desired || below >= above;
-        const maxHeight = Math.max(0, Math.min(360, down ? below : above));
-        const height = Math.min(desired, maxHeight);
-        next = {
-          left: Math.max(
-            8,
-            Math.min(panel.point?.x ?? bounds.right - width, window.innerWidth - width - 8),
-          ),
-          top: Math.max(
-            8,
-            Math.min(down ? bottom + 4 : top - height - 4, window.innerHeight - height - 8),
-          ),
-          width,
-          maxHeight,
-        };
-      }
-      setPosition((current) =>
-        current.left === next.left &&
-        current.top === next.top &&
-        current.width === next.width &&
-        current.maxHeight === next.maxHeight
-          ? current
-          : next,
-      );
-    };
-    place();
-    const observer = new ResizeObserver(place);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [panel]);
-  useEffect(() => {
-    if (!panel) return;
-    const trigger = panelTrigger();
-    const outside = (event: PointerEvent) => {
-      if (panelElement.current?.contains(event.target as Node)) return;
-      if (
-        panel.kind === 'reactions' &&
-        !panel.fromMenu &&
-        event.button === 0 &&
-        trigger?.contains(event.target as Node)
-      )
-        return;
-      setPanel(null);
-    };
-    const focusChanged = (event: FocusEvent) => {
-      if (
-        !panelElement.current?.contains(event.target as Node) &&
-        !trigger?.contains(event.target as Node)
-      )
-        setPanel(null);
-    };
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setPanel(null);
-        trigger?.focus({ preventScroll: true });
-        return;
-      }
-    };
-    const moved = (event: Event) => {
-      if (!(event.target instanceof Node) || !panelElement.current?.contains(event.target))
-        setPanel(null);
-    };
-    if (panel.kind === 'menu')
-      panelElement.current
-        ?.querySelector<HTMLButtonElement>('button')
-        ?.focus({ preventScroll: true });
-    document.addEventListener('pointerdown', outside);
-    document.addEventListener('focusin', focusChanged);
-    document.addEventListener('keydown', keydown);
-    document.addEventListener('scroll', moved, true);
-    window.addEventListener('resize', moved);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-      document.removeEventListener('focusin', focusChanged);
-      document.removeEventListener('keydown', keydown);
-      document.removeEventListener('scroll', moved, true);
-      window.removeEventListener('resize', moved);
-    };
-  }, [panel?.kind]);
+  useEffect(() => () => cancelHold(), [cancelHold]);
   async function leave(value: string, method: ReactionAnalytics['method']) {
     if (reacting || leaving) return;
     setLeaving(true);
@@ -640,7 +866,7 @@ export function MessageBubble({
     const next = nextReaction(reaction, value);
     setReacting(true);
     setPanel(null);
-    if (panel?.kind === 'reactions') panelTrigger()?.focus({ preventScroll: true });
+    if (panel?.kind === 'reactions') reactionFocus.current?.focus({ preventScroll: true });
     setError('');
     try {
       if (delay) await new Promise((done) => setTimeout(done, delay));
@@ -663,7 +889,6 @@ export function MessageBubble({
     if (!canCopy) return;
     const capture = analyticsForCurrentSession();
     setPanel(null);
-    if (panel) panelTrigger()?.focus({ preventScroll: true });
     try {
       const visual = presentationSchema.safeParse(message.presentation);
       const content = message.audioCaption ?? message.text;
@@ -690,6 +915,17 @@ export function MessageBubble({
     onReply?.(quote || undefined);
     setQuote('');
   }
+  const modelFailure =
+    !run && message.role === 'assistant' && message.streamId?.startsWith('model-failure:')
+      ? describeModelFailure(message.text)
+      : undefined;
+  const unexpectedError =
+    !run &&
+    message.role === 'assistant' &&
+    message.streamId?.startsWith('failure:') &&
+    message.presentation?.type === 'bug-report'
+      ? message.presentation
+      : undefined;
   return (
     <article
       ref={articleElement}
@@ -702,8 +938,42 @@ export function MessageBubble({
     >
       <div className="message-content">
         {work && <WorkLabel work={work} />}
-        {run && <ScheduleRunTrack run={run} />}
-        <div className="message-row" hidden={run?.outcome === 'failed'}>
+        {run && (
+          <Suspense fallback={null}>
+            <ScheduleRunTrack run={run} />
+          </Suspense>
+        )}
+        {modelFailure && (
+          <ModelFailureCard
+            failure={modelFailure}
+            alternative={
+              modelRecovery?.alternative ? undefined : modelFailureAlternative(message.text)
+            }
+            onRetry={modelRecovery?.tryAgain ?? (onRetry && !streaming ? onRetry : undefined)}
+            useAlternative={modelRecovery?.alternative}
+            retryDisabled={answersDisabled || modelRecovery?.disabled}
+          />
+        )}
+        {unexpectedError && (
+          <Suspense fallback={null}>
+            <BugReportNotice
+              draftId={unexpectedError.draftId}
+              title={unexpectedError.title}
+              summary={unexpectedError.summary}
+              details={message.text}
+            />
+          </Suspense>
+        )}
+        <div
+          className="message-row"
+          hidden={
+            run?.outcome === 'failed' ||
+            (run && message.text === scheduleRunText(run)) ||
+            Boolean(modelFailure) ||
+            Boolean(unexpectedError) ||
+            !hasBubbleContent
+          }
+        >
           <div className={`message-bubble${!streaming && shownReaction ? ' has-reaction' : ''}`}>
             <div
               className="message-body"
@@ -723,6 +993,7 @@ export function MessageBubble({
                 )
                   return;
                 const point = { x: event.clientX, y: event.clientY };
+                attachHoldListeners();
                 hold.current = {
                   ...point,
                   pointerId: event.pointerId,
@@ -776,6 +1047,8 @@ export function MessageBubble({
                   approval={message.approval!}
                   disabled={answersDisabled}
                   onAnswer={onApprove}
+                  onStopTask={onStopTask}
+                  taskStopped={taskStopped}
                 >
                   {cardTitle}
                 </ApprovalChoiceCard>
@@ -787,6 +1060,7 @@ export function MessageBubble({
                   title={cardTitle}
                   disabled={answersDisabled}
                   onAnswer={onAnswer!}
+                  onDismiss={onDismiss}
                 />
               ) : card === 'answered' ? (
                 <ChoiceAnswer
@@ -795,9 +1069,9 @@ export function MessageBubble({
                   title={cardTitle}
                 />
               ) : (
-                visibleText && (
+                shownText && (
                   <MessageText
-                    text={visibleText}
+                    text={shownText}
                     connectedAppIds={connectedAppIds}
                     handoff={!streaming && handoff}
                     handoffPaused={handoffPaused}
@@ -808,17 +1082,27 @@ export function MessageBubble({
               {message.role === 'assistant' &&
                 !streaming &&
                 message.presentation &&
+                (!outsideCard || cardInRow) &&
                 message.presentation.type !== 'apps' &&
                 message.presentation.type !== 'schedule-run' &&
+                !unexpectedError &&
                 (message.presentation.type === 'bug-report' ? (
-                  <BugReportCard
-                    key={message.presentation.draftId}
-                    draftId={message.presentation.draftId}
-                    title={message.presentation.title}
-                    summary={message.presentation.summary}
-                  />
+                  <Suspense fallback={null}>
+                    <BugReportCard
+                      key={message.presentation.draftId}
+                      draftId={message.presentation.draftId}
+                      title={message.presentation.title}
+                      summary={message.presentation.summary}
+                    />
+                  </Suspense>
                 ) : (
-                  <MessagePresentation value={message.presentation} messageId={message.id} />
+                  <CardPickContext.Provider value={cardPick}>
+                    <MessagePresentation
+                      value={message.presentation}
+                      messageId={message.id}
+                      preferList={hasCardChoices}
+                    />
+                  </CardPickContext.Provider>
                 ))}
               {message.role === 'assistant' && message.attachments.length > 0 && (
                 <MessageAttachments
@@ -880,26 +1164,76 @@ export function MessageBubble({
                     </Tooltip>
                   )}
                   {message.role === 'assistant' && (
-                    <Tooltip content="React">
-                      <button
-                        type="button"
-                        className="message-trigger message-react-trigger"
-                        ref={pickerTrigger}
-                        aria-label="React to message"
-                        aria-haspopup="dialog"
-                        aria-expanded={panel?.kind === 'reactions'}
-                        disabled={reacting}
-                        onClick={() =>
-                          setPanel(
-                            panel?.kind === 'reactions'
-                              ? null
-                              : { kind: 'reactions', expanded: false },
-                          )
+                    <PopoverRoot
+                      open={panel?.kind === 'reactions'}
+                      onOpenChange={(next, details) => {
+                        if (next)
+                          openReactions(
+                            false,
+                            !(details.event instanceof MouseEvent) || details.event.detail === 0,
+                          );
+                        else {
+                          if (details.reason === 'outside-press' || details.reason === 'focus-out')
+                            reactionFocus.current = null;
+                          setPanel(null);
                         }
-                      >
-                        <SmilePlus size={17} aria-hidden="true" />
-                      </button>
-                    </Tooltip>
+                      }}
+                    >
+                      <Tooltip content="React">
+                        <Popover.Trigger
+                          render={
+                            <button
+                              type="button"
+                              className="message-trigger message-react-trigger"
+                              ref={pickerTrigger}
+                              aria-label="React to message"
+                              disabled={reacting}
+                            />
+                          }
+                        >
+                          <SmilePlus size={17} aria-hidden="true" />
+                        </Popover.Trigger>
+                      </Tooltip>
+                      <Popover.Portal>
+                        <PopoverPositioner
+                          className="chat-emoji-positioner"
+                          anchor={panel?.kind === 'reactions' ? panel.anchor : undefined}
+                          align={panel?.kind === 'reactions' && panel.fromMenu ? 'start' : 'end'}
+                          sideOffset={4}
+                          collisionPadding={8}
+                        >
+                          <Popover.Popup
+                            className={`chat-emoji-popover${panel?.kind === 'reactions' && panel.expanded ? '' : ' is-compact'}`}
+                            aria-label="Choose a reaction"
+                            finalFocus={() => reactionFocus.current ?? false}
+                          >
+                            <Suspense fallback={<Loading label="Loading emoji…" />}>
+                              <ReactionPicker
+                                expanded={panel?.kind === 'reactions' && panel.expanded}
+                                keyboard={panel?.kind === 'reactions' && panel.keyboard}
+                                selected={reaction}
+                                onExpand={() =>
+                                  setPanel((current) =>
+                                    current?.kind === 'reactions'
+                                      ? { ...current, expanded: true }
+                                      : current,
+                                  )
+                                }
+                                onSelect={(emoji, name) =>
+                                  void react(
+                                    emoji,
+                                    panel?.kind === 'reactions' && panel.expanded
+                                      ? 'picker'
+                                      : 'quick',
+                                    name,
+                                  )
+                                }
+                              />
+                            </Suspense>
+                          </Popover.Popup>
+                        </PopoverPositioner>
+                      </Popover.Portal>
+                    </PopoverRoot>
                   )}
                   {canCopy && (
                     <Tooltip content={copied ? 'Copied' : 'Copy message'}>
@@ -953,9 +1287,32 @@ export function MessageBubble({
             )}
           </div>
         </div>
-        {message.role === 'assistant' && !streaming && message.presentation?.type === 'apps' && (
-          <MessagePresentation value={message.presentation} messageId={message.id} />
+        {onRetry && !streaming && !modelFailure && (
+          <div className="message-retry">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={answersDisabled}
+              onClick={onRetry}
+            >
+              Retry
+            </Button>
+          </div>
         )}
+        {task && <div className="message-task">{task}</div>}
+        {message.role === 'assistant' &&
+          !streaming &&
+          message.presentation &&
+          ((outsideCard && !cardInRow) || message.presentation.type === 'apps') && (
+            <CardPickContext.Provider value={cardPick}>
+              <MessagePresentation
+                value={message.presentation}
+                messageId={message.id}
+                preferList={hasCardChoices}
+              />
+            </CardPickContext.Provider>
+          )}
         {message.role === 'assistant' && !streaming && message.approval?.fields && (
           <ApprovalCard approval={message.approval} disabled={answersDisabled} onAnswer={onApprove}>
             <ApprovalFields
@@ -965,9 +1322,7 @@ export function MessageBubble({
             />
           </ApprovalCard>
         )}
-        {message.role === 'assistant' && !streaming && codeRequest && (
-          <CodeRequestCard kind={codeRequest} />
-        )}
+        {message.role === 'assistant' && !streaming && codeRequest && <CodeRequestCard />}
         {quote &&
           onReply &&
           createPortal(
@@ -993,98 +1348,52 @@ export function MessageBubble({
           </span>
         )}
       </div>
-      {panel &&
-        createPortal(
-          panel.kind === 'menu' ? (
-            <ActionMenuSurface
-              className="chat-message-menu"
-              ref={panelElement}
-              aria-label="Message actions"
-              style={position}
-              onKeyDownCapture={(event) => {
-                if (
-                  event.key !== 'Tab' ||
-                  event.altKey ||
-                  event.ctrlKey ||
-                  event.metaKey ||
-                  event.nativeEvent.isComposing
-                )
-                  return;
-                event.preventDefault();
-                event.stopPropagation();
-                const target = actionMenuTabTarget(
-                  menuTrigger.current,
-                  event.shiftKey,
-                  panelElement.current,
-                );
-                setPanel(null);
-                target?.focus({ preventScroll: true });
-              }}
-            >
-              {onReply && (
-                <ActionMenuItem onClick={() => reply('context_menu')}>
-                  <CornerUpLeft size={16} aria-hidden="true" />
-                  Reply
-                </ActionMenuItem>
-              )}
-              {message.role === 'assistant' && (
-                <ActionMenuItem
-                  disabled={reacting}
-                  onClick={() =>
-                    setPanel({
-                      kind: 'reactions',
-                      expanded: false,
-                      fromMenu: true,
-                      point: { x: position.left, y: position.top },
-                    })
-                  }
-                >
-                  <SmilePlus size={16} aria-hidden="true" />
-                  React
-                </ActionMenuItem>
-              )}
-              {canCopy && (
-                <>
-                  <ActionMenuItem onClick={() => void copy('context_menu')}>
-                    {copied ? (
-                      <Check size={16} aria-hidden="true" />
-                    ) : (
-                      <Copy size={16} aria-hidden="true" />
-                    )}
-                    Copy
-                  </ActionMenuItem>
-                  {!panel.compact && (
-                    <ActionMenuItem onClick={() => void copy('context_menu', true)}>
-                      <Copy size={16} aria-hidden="true" />
-                      Copy Markdown
-                    </ActionMenuItem>
+      {canOpenMenu && (
+        <Menu.Root {...menu.root}>
+          <ActionMenuPopup
+            menu={menu}
+            label="Message actions"
+            className="chat-message-menu"
+            anchor={(panel?.kind === 'menu' && panel.anchor) || menuTrigger}
+            align="start"
+            sideOffset={0}
+          >
+            {onReply && (
+              <ActionMenuItem onClick={() => reply('context_menu')}>
+                <CornerUpLeft size={16} aria-hidden="true" />
+                Reply
+              </ActionMenuItem>
+            )}
+            {message.role === 'assistant' && (
+              <ActionMenuItem
+                disabled={reacting}
+                onClick={(event) => openReactions(true, event.detail === 0)}
+              >
+                <SmilePlus size={16} aria-hidden="true" />
+                React
+              </ActionMenuItem>
+            )}
+            {canCopy && (
+              <>
+                <ActionMenuItem onClick={() => void copy('context_menu')}>
+                  {copied ? (
+                    <Check size={16} aria-hidden="true" />
+                  ) : (
+                    <Copy size={16} aria-hidden="true" />
                   )}
-                </>
-              )}
-            </ActionMenuSurface>
-          ) : (
-            <div
-              className={`chat-emoji-popover${panel.expanded ? '' : ' is-compact'}`}
-              role="dialog"
-              aria-label="Choose a reaction"
-              aria-modal="false"
-              ref={panelElement}
-              style={{ ...position, height: panel.expanded ? position.maxHeight : undefined }}
-            >
-              <Suspense fallback={<Loading label="Loading emoji…" />}>
-                <ReactionPicker
-                  expanded={panel.expanded}
-                  selected={reaction}
-                  onExpand={() => setPanel({ ...panel, expanded: true })}
-                  onSelect={(emoji, name) =>
-                    void react(emoji, panel.expanded ? 'picker' : 'quick', name)
-                  }
-                />
-              </Suspense>
-            </div>
-          ),
-          document.body,
-        )}
+                  Copy
+                </ActionMenuItem>
+                {!(panel?.kind === 'menu' && panel.compact) && (
+                  <ActionMenuItem onClick={() => void copy('context_menu', true)}>
+                    <Copy size={16} aria-hidden="true" />
+                    Copy Markdown
+                  </ActionMenuItem>
+                )}
+              </>
+            )}
+          </ActionMenuPopup>
+        </Menu.Root>
+      )}
     </article>
   );
-}
+});

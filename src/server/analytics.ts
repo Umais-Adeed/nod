@@ -90,7 +90,7 @@ async function installationId(root: string, supplied?: string) {
 }
 
 const hostedProvider = z.enum([...apiKeyModelProviders, 'typesafe']);
-const systemActivity = z.enum(['memory_learning', 'onboarding', 'writing_style']);
+const systemActivity = z.enum(['memory_learning', 'onboarding', 'schedule_ideas', 'writing_style']);
 
 export function analyticsModel(provider: string, model?: string) {
   const hosted = hostedProvider.safeParse(provider).data;
@@ -120,6 +120,7 @@ export function toolUsed(event: Extract<RuntimeObservation, { type: 'tool_end' }
           ? 'web'
           : (analyticsTool.safeParse(event.name).data ?? 'other'),
       outcome: event.status,
+      ...(event.failure ? { failure_reason: event.failure } : {}),
       duration_ms: Number.isFinite(event.durationMs)
         ? Math.max(0, Math.round(event.durationMs))
         : 0,
@@ -325,6 +326,21 @@ export async function createAnalytics(options: {
       expected,
     );
   }
+  function setTeamBotsNotifyRequested(
+    owner: string,
+    requestedAt = new Date().toISOString(),
+    expected?: ReturnType<typeof consent>,
+  ) {
+    return setOwnerPersonProperties(
+      owner,
+      {
+        team_bots_notify_requested: true,
+        team_bots_notify_requested_at: requestedAt,
+      },
+      undefined,
+      expected,
+    );
+  }
   function setUsageData(owner: string, enabled: boolean, revision = state(owner).revision) {
     const current = state(owner);
     if (current.enabled === enabled && current.revision === revision) return;
@@ -346,6 +362,7 @@ export async function createAnalytics(options: {
     setOnboardingProfileAnswers,
     setOnboardingProfileProperties,
     setUpdatesEmail,
+    setTeamBotsNotifyRequested,
     withRun<T>(owner: string, operation: () => T, traceIds?: TraceIds): T {
       return runs.run(
         { owner, id: randomUUID(), consent: consent(owner), traceIds: safeTraceIds(traceIds) },
@@ -459,8 +476,7 @@ export const analyticsRoutes = new Map<
     channel((provider) => (provider === 'telegram' ? 'connect_started' : 'update')),
   ],
   ['POST /api/channel-settings/telegram/pairing', channel('connect_started')],
-  ['POST /api/channel-settings/telegram/confirm', channel('update')],
-  ['POST /api/channel-settings/telegram/user', channel('update')],
+  ['POST /api/channel-settings/whatsapp/phone', channel('connect_started')],
   ['POST /api/channel-settings/whatsapp/pairing', channel('connect_started')],
   ['POST /api/channel-settings/:provider/reconnect', channel('connect_started')],
   ['DELETE /api/channel-settings/whatsapp/pairing', channel('disconnect')],

@@ -1,15 +1,53 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import { presentationSchema, type Presentation } from '../../shared/presentation';
 import { ArrowRight, ChevronDown, ExternalLink, Maximize2 } from './icons';
 import { useArtifactDrawer } from './artifact-context';
-import { ConnectApps } from './presentation-apps';
-import { Booking } from './presentation-booking';
-import { PresentationChart } from './presentation-chart';
-import { Flights, Seats } from './presentation-travel';
 import { useAnalyticsView } from '../hooks/use-analytics-view';
 import { captureAnalytics } from '../lib/analytics';
-import { Places } from './presentation-places';
 import { Button } from './ui';
+
+const ConnectApps = lazy(() =>
+  import('./presentation-apps').then((m) => ({ default: m.ConnectApps })),
+);
+const Booking = lazy(() => import('./presentation-booking').then((m) => ({ default: m.Booking })));
+const PresentationChart = lazy(() =>
+  import('./presentation-chart').then((m) => ({ default: m.PresentationChart })),
+);
+const Flights = lazy(() => import('./presentation-travel').then((m) => ({ default: m.Flights })));
+const Seats = lazy(() => import('./presentation-travel').then((m) => ({ default: m.Seats })));
+const Places = lazy(() => import('./presentation-places').then((m) => ({ default: m.Places })));
+const PresentationCards = lazy(() =>
+  import('./presentation-cards').then((m) => ({
+    default: function PresentationCards({
+      visual,
+      preferList,
+    }: {
+      visual: Presentation;
+      preferList?: boolean;
+    }) {
+      return (
+        <>
+          {(visual.type === 'items' ||
+            visual.type === 'schedule' ||
+            visual.type === 'facts' ||
+            visual.type === 'compare') && <m.CardHead visual={visual} />}
+          {visual.type === 'items' && (
+            <m.Items key={JSON.stringify(visual)} visual={visual} preferList={preferList} />
+          )}
+          {visual.type === 'schedule' && <m.Schedule visual={visual} />}
+          {visual.type === 'facts' && <m.FactList visual={visual} />}
+          {visual.type === 'compare' && <m.Compare visual={visual} />}
+          {visual.type === 'draft' && <m.Draft visual={visual} />}
+          {'note' in visual && <m.CardNote note={visual.note} />}
+          {visual.type === 'facts' && <m.FactAction action={visual.action} />}
+          {(visual.type === 'items' || visual.type === 'compare') && (
+            <m.CardPickSend links={m.pickLinks(visual)} />
+          )}
+        </>
+      );
+    },
+  })),
+);
 
 type Visual<T extends Presentation['type']> = Extract<Presentation, { type: T }>;
 
@@ -17,10 +55,12 @@ export function MessagePresentation({
   value,
   messageId,
   analyticsKey,
+  preferList,
 }: {
   value: unknown;
   messageId?: string;
   analyticsKey?: string;
+  preferList?: boolean;
 }) {
   const parsed = presentationSchema.safeParse(value);
   const drawer = useArtifactDrawer();
@@ -38,7 +78,12 @@ export function MessagePresentation({
       </p>
     );
   const visual = parsed.data;
-  if (visual.type === 'apps') return <ConnectApps visual={visual} analyticsRef={root} />;
+  if (visual.type === 'apps')
+    return (
+      <Suspense fallback={null}>
+        <ConnectApps visual={visual} analyticsRef={root} />
+      </Suspense>
+    );
   const expandAction =
     messageId && visual.type !== 'image' ? (
       <Button
@@ -70,17 +115,25 @@ export function MessagePresentation({
       aria-label={visual.title}
     >
       {visual.type !== 'flights' && visual.type !== 'booking' && expandAction}
-      {visual.type === 'image' && <PresentedImage key={visual.artifactId} visual={visual} />}
-      {visual.type === 'flights' && (
-        <Flights key={JSON.stringify(visual)} visual={visual} action={expandAction} />
-      )}
-      {visual.type === 'seats' && <Seats key={JSON.stringify(visual)} visual={visual} />}
-      {visual.type === 'map' && <Places key={JSON.stringify(visual)} visual={visual} />}
-      {visual.type === 'booking' && <Booking visual={visual} action={expandAction} />}
-      {visual.type === 'diagram' && <Diagram key={JSON.stringify(visual)} visual={visual} />}
-      {visual.type === 'chart' && (
-        <PresentationChart key={JSON.stringify(visual)} visual={visual} />
-      )}
+      <Suspense fallback={null}>
+        {visual.type === 'image' && <PresentedImage key={visual.artifactId} visual={visual} />}
+        {visual.type === 'flights' && (
+          <Flights key={JSON.stringify(visual)} visual={visual} action={expandAction} />
+        )}
+        {visual.type === 'seats' && <Seats key={JSON.stringify(visual)} visual={visual} />}
+        {visual.type === 'map' && <Places key={JSON.stringify(visual)} visual={visual} />}
+        {visual.type === 'booking' && <Booking visual={visual} action={expandAction} />}
+        {visual.type === 'diagram' && <Diagram key={JSON.stringify(visual)} visual={visual} />}
+        {visual.type === 'chart' && (
+          <PresentationChart key={JSON.stringify(visual)} visual={visual} />
+        )}
+        {(visual.type === 'items' ||
+          visual.type === 'schedule' ||
+          visual.type === 'facts' ||
+          visual.type === 'compare' ||
+          visual.type === 'draft' ||
+          'note' in visual) && <PresentationCards visual={visual} preferList={preferList} />}
+      </Suspense>
       {visual.type !== 'flights' && (visual.asOf || visual.sources.length > 0) && (
         <details className="presentation-sources">
           <summary>
@@ -200,11 +253,22 @@ function Diagram({ visual }: { visual: Visual<'diagram'> }) {
   for (const level of levels) {
     const ids = [...rows].filter(([, row]) => row === level).map(([id]) => id);
     ids.forEach((id, index) =>
-      points.set(id, { x: 40 + ((index + 0.5) * (width - 80)) / ids.length, y: level * 116 + 56 }),
+      points.set(id, { x: 40 + ((index + 0.5) * (width - 80)) / ids.length, y: level * 140 + 64 }),
     );
   }
   const scale = availableWidth ? Math.min(1, availableWidth / width) : 1;
-  const height = levels.length * 116;
+  const height = levels.length * 140;
+  const edgeLabels: Array<{ key: number; text: string; x: number; y: number }> = [];
+  const railTargets = [
+    ...new Set(
+      visual.edges
+        .filter(
+          (edge) =>
+            edge.from !== edge.to && points.get(edge.to)!.y - points.get(edge.from)!.y !== 140,
+        )
+        .map((edge) => edge.to),
+    ),
+  ];
   const node = selected ? nodes.get(selected) : undefined;
   const connections = visual.edges.filter((edge) => edge.from === selected || edge.to === selected);
   return (
@@ -229,15 +293,31 @@ function Diagram({ visual }: { visual: Visual<'diagram'> }) {
               {visual.edges.map((edge, index) => {
                 const a = points.get(edge.from)!,
                   b = points.get(edge.to)!;
-                const y1 = a.y + 34,
-                  y2 = b.y - 36;
-                const rail = width - 12 - (index % 6) * 5;
-                const path =
-                  edge.from === edge.to
-                    ? `M ${a.x + 78} ${a.y - 14} H ${a.x + 98} V ${a.y + 50} H ${a.x} V ${a.y + 36}`
-                    : b.y - a.y === 116
-                      ? `M ${a.x} ${y1} C ${a.x} ${(y1 + y2) / 2}, ${b.x} ${(y1 + y2) / 2}, ${b.x} ${y2}`
-                      : `M ${a.x} ${y1} V ${y1 + 16} H ${rail} V ${y2 - 16} H ${b.x} V ${y2}`;
+                const y1 = a.y + 42,
+                  y2 = b.y - 44;
+                const slot = railTargets.indexOf(edge.to);
+                const rail = width - 12 - (slot % 6) * 6;
+                const loop = edge.from === edge.to;
+                const direct = b.y - a.y === 140;
+                const path = loop
+                  ? `M ${a.x + 78} ${a.y - 14} H ${a.x + 98} V ${a.y + 58} H ${a.x} V ${a.y + 44}`
+                  : direct
+                    ? `M ${a.x} ${y1} C ${a.x} ${(y1 + y2) / 2}, ${b.x} ${(y1 + y2) / 2}, ${b.x} ${y2}`
+                    : `M ${a.x} ${y1} V ${y1 + 16} H ${rail} V ${y2 - 16 - (slot % 4) * 6} H ${b.x} V ${y2}`;
+                const crowded = (key: 'from' | 'to', id: string) =>
+                  visual.edges.filter(
+                    (other) =>
+                      other[key] === id &&
+                      points.get(other.to)!.y - points.get(other.from)!.y === 140,
+                  ).length > 1;
+                const along = crowded('to', edge.to) ? (crowded('from', edge.from) ? 0 : 0.3) : 0.7;
+                if (edge.label && direct && along)
+                  edgeLabels.push({
+                    key: index,
+                    text: edge.label,
+                    x: a.x + (b.x - a.x) * along,
+                    y: (y1 + y2) / 2,
+                  });
                 return (
                   <path
                     key={index}
@@ -248,6 +328,15 @@ function Diagram({ visual }: { visual: Visual<'diagram'> }) {
                 );
               })}
             </svg>
+            {edgeLabels.map((label) => (
+              <span
+                key={label.key}
+                className="diagram-edge-label"
+                style={{ left: label.x, top: label.y }}
+              >
+                {label.text}
+              </span>
+            ))}
             {visual.nodes.map((item) => {
               const point = points.get(item.id)!;
               return (
@@ -255,12 +344,13 @@ function Diagram({ visual }: { visual: Visual<'diagram'> }) {
                   key={item.id}
                   type="button"
                   className="diagram-node"
-                  style={{ left: point.x - 78, top: point.y - 34 }}
+                  style={{ left: point.x - 78, top: point.y - 42 }}
                   aria-pressed={item.id === selected}
                   title={item.label}
                   onClick={() => setSelected(item.id)}
                 >
                   <span>{item.label}</span>
+                  {item.detail && <small>{item.detail}</small>}
                 </button>
               );
             })}

@@ -15,13 +15,20 @@ export interface AccountSettings {
   onboardingCompleted: boolean;
   usageData: boolean;
   traces: boolean;
+  teamBotsNotified: boolean;
+  teamBotsDismissed: boolean;
 }
 
 export interface SessionResponse {
   analytics?: AnalyticsConfiguration;
   user: AccountUser | null;
   settings: (AccountSettings & { usageDataRevision?: string }) | null;
-  capabilities: { developer: boolean; traces: boolean; updatesEmail: boolean };
+  capabilities: {
+    developer: boolean;
+    turnTraces?: boolean;
+    traces: boolean;
+    updatesEmail: boolean;
+  };
 }
 
 export interface AccountUpdate {
@@ -29,10 +36,8 @@ export interface AccountUpdate {
   onboardingCompleted?: true;
   usageData?: boolean;
   traces?: boolean;
-}
-
-export interface AccountPreparationResponse {
-  ok: true;
+  teamBotsNotified?: true;
+  teamBotsDismissed?: true;
 }
 
 export type AccountPreferences = Preferences;

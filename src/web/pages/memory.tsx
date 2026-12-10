@@ -43,7 +43,10 @@ import {
   Loading,
   Notice,
   SearchField,
+  Select,
   Switch,
+  Toggle,
+  ToggleGroup,
 } from '../components/ui';
 import { usePageData } from '../hooks/use-page-data';
 import { api, errorMessage } from '../lib/api';
@@ -149,35 +152,29 @@ function Stages({
   disabled?: boolean;
 }) {
   return (
-    <div className="memory-stages" role="group" aria-label="Filter by status">
-      <button
-        type="button"
-        className="memory-stage"
-        disabled={disabled}
-        aria-pressed={!selected}
-        onClick={() => onSelect(null)}
-      >
+    <ToggleGroup
+      className="memory-stages"
+      aria-label="Filter by status"
+      value={[selected ?? 'all']}
+      disabled={disabled}
+      onValueChange={([value]) => onSelect(value && value !== 'all' ? value : null)}
+    >
+      <Toggle value="all" className="memory-stage">
         All
         <span className="memory-stage-count">
           {counts.tentative + counts.observed + counts.stated}
         </span>
-      </button>
+      </Toggle>
       {stages.map((stage) => (
         <Tooltip key={stage.id} content={stage.hint}>
-          <button
-            type="button"
-            className="memory-stage"
-            disabled={disabled}
-            aria-pressed={selected === stage.id}
-            onClick={() => onSelect(selected === stage.id ? null : stage.id)}
-          >
+          <Toggle value={stage.id} className="memory-stage">
             <MemoryMark stage={stage.id} />
             {stage.label}
             <span className="memory-stage-count">{counts[stage.id]}</span>
-          </button>
+          </Toggle>
         </Tooltip>
       ))}
-    </div>
+    </ToggleGroup>
   );
 }
 
@@ -717,6 +714,7 @@ function ArchivedDetail({
 function SkillDetail({
   skill,
   onChange,
+  onRestore,
   onForget,
   onBack,
   onDirtyChange,
@@ -724,6 +722,7 @@ function SkillDetail({
 }: {
   skill: LearnedSkill;
   onChange(body: { description: string; body: string }): Promise<void>;
+  onRestore(version: number): Promise<void>;
   onForget(): Promise<void>;
   onBack?: () => void;
   onDirtyChange?(dirty: boolean): void;
@@ -802,7 +801,9 @@ function SkillDetail({
       <Back onBack={onBack} disabled={dirty || busy} />
       <p className="memory-status">
         <MemoryMark stage="skills" />
-        Skill
+        {skill.overlayFor ? `Overlay for ${skill.overlayFor}` : 'Skill'}
+        {skill.version ? ` · v${skill.version}` : ''}
+        {skill.stale ? ' · Needs review' : ''}
       </p>
       {mode === 'edit' ? (
         <form
@@ -908,6 +909,17 @@ function SkillDetail({
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => setMode('forget')}>
               Forget skill
             </Button>
+            {skill.history && skill.history.length > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={() => void run(() => onRestore(skill.history!.at(-1)!.version))}
+              >
+                <Undo2 size={15} aria-hidden="true" />
+                Restore v{skill.history.at(-1)!.version}
+              </Button>
+            )}
           </div>
         )
       )}
@@ -945,7 +957,7 @@ function AddNote({
   }
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="memory-dialog" aria-describedby={undefined} data-analytics-private>
+      <DialogContent className="memory-dialog" data-analytics-private>
         <DialogTitle>Add a note</DialogTitle>
         <form className="memory-form" onSubmit={submit}>
           <textarea
@@ -960,17 +972,12 @@ function AddNote({
           />
           <div className="memory-dialog-row">
             <Field label="Kind">
-              <select
+              <Select
                 className="input"
+                options={memoryAreas.map((value) => ({ value, label: areaLabels[value] }))}
                 value={area}
-                onChange={(event) => setArea(event.target.value as MemoryArea)}
-              >
-                {memoryAreas.map((value) => (
-                  <option key={value} value={value}>
-                    {areaLabels[value]}
-                  </option>
-                ))}
-              </select>
+                onValueChange={setArea}
+              />
             </Field>
             <Field label="Keep until">
               <input
@@ -1057,10 +1064,7 @@ function ImportNotes({
       <DialogContent
         className="memory-dialog memory-import"
         data-analytics-private
-        onOpenAutoFocus={(event) => {
-          event.preventDefault();
-          copyButton.current?.focus();
-        }}
+        initialFocus={copyButton}
       >
         <DialogTitle>
           {!result ? 'Import memory' : result.added ? 'Memory imported' : 'Nothing new to add'}
@@ -1513,6 +1517,9 @@ export function Memory({
       onChange={async (body) => {
         await send(`/api/memory/skills/${skill.name}`, 'PATCH', body);
       }}
+      onRestore={async (version) => {
+        await send(`/api/memory/skills/${skill.name}/restore`, 'POST', { version });
+      }}
       onForget={async () => {
         await send(`/api/memory/skills/${skill.name}`, 'DELETE');
         setChosen(undefined);
@@ -1547,7 +1554,7 @@ export function Memory({
         </div>
       )}
       {settingError && <Notice>{settingError}</Notice>}
-      {loadError && !view && <Notice>Could not load your memory.</Notice>}
+      {loadError && !view && <Notice>Could not load your memory. {loadError}</Notice>}
       {!view ? (
         loading && <Loading label="Loading memory…" />
       ) : pageMode ? (
@@ -1585,7 +1592,7 @@ export function Memory({
               onClick={() => {
                 setExporting(true);
                 setSettingError('');
-                downloadExport('/api/memory/export', 'nod-memory.md', 'Your memory')
+                downloadExport('/api/memory/export', 'nod-memory.md')
                   .catch((cause) => setSettingError(errorMessage(cause)))
                   .finally(() => setExporting(false));
               }}
