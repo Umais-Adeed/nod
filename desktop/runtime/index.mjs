@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
 import {
@@ -14,23 +13,24 @@ import {
   rmdir,
   writeFile,
 } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { cpus as hostCpus, homedir, totalmem } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pipeline } from 'node:stream/promises';
-import { guestConfiguration, protectGuest, protectNetworks } from './guest-config.mjs';
+import { moveDatabase } from './database.mjs';
+import { guestConfiguration, guestSwap, protectGuest, protectNetworks } from './guest-config.mjs';
 import {
   assetHash,
+  availablePort,
+  execute,
   findRuntimeAssets,
   openRuntimeAssets,
   removeUnusedRuntimes,
 } from './assets.mjs';
 
-export { installRuntimeArchive } from './assets.mjs';
+export { availablePort, execute, installRuntimeArchive } from './assets.mjs';
 
 const preparing = new Map();
-const storageReady = new Map();
 const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 async function fileHash(path) {
@@ -103,104 +103,6 @@ export async function retainStopExecutable(lima, controlRoot) {
   }
 }
 
-export function execute(
-  command,
-  args,
-  { env, signal, timeout = 120_000, input, encoding = 'utf8' } = {},
-) {
-  signal?.throwIfAborted();
-  return new Promise((resolveRun, reject) => {
-    const child = spawn(command, args, {
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
-      windowsHide: true,
-    });
-    let output = '';
-    let stdout = '';
-    let stdoutBytes = 0;
-    let timedOut = false;
-    let spawnError;
-    let killTimer;
-    const stop = () => {
-      child.kill('SIGTERM');
-      killTimer ??= setTimeout(() => {
-        child.kill('SIGKILL');
-        child.stdin.destroy();
-        child.stdout.destroy();
-        child.stderr.destroy();
-      }, 5000);
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, timeout);
-    const collect = (chunk) => {
-      output = (output + chunk).slice(-128 * 1024);
-    };
-    child.stdout.setEncoding(encoding);
-    child.stderr.setEncoding(encoding);
-    child.stdout.on('data', (chunk) => {
-      collect(chunk);
-      stdoutBytes += Buffer.byteLength(chunk, encoding);
-      if (stdoutBytes <= 8 * 1024 * 1024) stdout += chunk;
-    });
-    child.stderr.on('data', collect);
-    child.on('error', (error) => {
-      spawnError = error;
-    });
-    signal?.addEventListener('abort', stop, { once: true });
-    child.stdin.on('error', () => {});
-    if (input?.pipe)
-      pipeline(input, child.stdin).catch((error) => {
-        spawnError = error;
-        stop();
-      });
-    else child.stdin.end(input);
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      signal?.removeEventListener('abort', stop);
-      if (signal?.aborted) return reject(new Error('Nod setup was cancelled.'));
-      const failure = (message) =>
-        Object.assign(new Error(message), {
-          details: [spawnError?.stack, output.replaceAll('\0', '').trim()]
-            .filter(Boolean)
-            .join('\n'),
-        });
-      if (spawnError)
-        return reject(
-          failure(`Nod could not launch its bundled runtime (${spawnError.code || 'unknown'}).`),
-        );
-      if (timedOut) return reject(failure('Nod runtime setup took too long. Please retry.'));
-      if (code !== 0) {
-        const detail = output.replaceAll('\0', '').replace(/\s+/g, ' ').trim();
-        return reject(
-          failure(
-            `Nod runtime command failed (${code})${
-              detail ? `: ${detail.length > 300 ? '…' : ''}${detail.slice(-300)}` : '.'
-            }`,
-          ),
-        );
-      }
-      if (stdoutBytes > 8 * 1024 * 1024)
-        return reject(failure('Nod runtime command produced too much output.'));
-      resolveRun(stdout.trim());
-    });
-  });
-}
-
-export async function availablePort() {
-  const server = createServer();
-  await new Promise((resolvePort, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolvePort);
-  });
-  const port = server.address().port;
-  await new Promise((resolveClose) => server.close(resolveClose));
-  return port;
-}
-
 export async function waitFor(operation, { signal, attempts = 240, interval = 250 } = {}) {
   let failure;
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -216,13 +118,14 @@ export async function waitFor(operation, { signal, attempts = 240, interval = 25
   throw failure;
 }
 
-async function prepare(options, onComputerStart) {
+async function prepare(options, onComputerStart, progress = {}) {
   if (process.platform === 'win32' && process.arch === 'x64') {
     const { prepareWindowsRuntime } = await import('./windows.mjs');
-    return prepareWindowsRuntime(options, onComputerStart);
+    return prepareWindowsRuntime({ ...options, finishRuntime }, onComputerStart);
   }
   if (!['darwin', 'linux'].includes(process.platform) || !['arm64', 'x64'].includes(process.arch))
     throw new Error('This Nod build requires a Mac or a 64-bit Linux computer.');
+  progress.step = 'check';
   if (process.platform === 'linux')
     await access('/dev/kvm', constants.R_OK | constants.W_OK).catch(() => {
       throw Object.assign(
@@ -236,6 +139,7 @@ async function prepare(options, onComputerStart) {
   const resourcesPath = resolve(options.resourcesPath || options.resources);
   const onStatus = options.onStatus || options.onProgress || (() => {});
   const signal = options.signal;
+  progress.step = 'assets';
   await mkdir(dataRoot, { recursive: true, mode: 0o700 });
   const controlRoot = join(dataRoot, 'desktop-runtime');
   await mkdir(controlRoot, { recursive: true, mode: 0o700 });
@@ -243,11 +147,13 @@ async function prepare(options, onComputerStart) {
     resourcesPath,
     onStatus,
     signal,
+    fetch: options.fetch,
     resolveDownloadUrl: options.resolveDownloadUrl,
   });
   let downloading = runtimeAssets.paths.length > 0;
   let waiting;
   const status = (phase, message, stage = 'computer') => {
+    if (stage !== 'computer') progress.step = stage;
     const value = { phase, message, stage };
     if (downloading) waiting = value;
     else onStatus(value);
@@ -358,6 +264,7 @@ async function prepare(options, onComputerStart) {
     execute(docker, args, { env: dockerEnvironment, signal, ...extra });
   const runLima = (args, extra = {}) =>
     execute(lima, args, { env: hostEnvironment, signal, ...extra });
+  progress.step = 'check';
   let exists = false;
   try {
     await access(join(limaHome, vm, 'lima.yaml'));
@@ -383,11 +290,13 @@ async function prepare(options, onComputerStart) {
     }
   }
   if (saved.initializing) {
+    progress.step = 'create';
     status('preparing', 'Replacing your unfinished private computer…');
     if (exists) await runLima(['delete', '--force', vm], { timeout: 120_000 });
     else await rm(join(limaHome, vm), { recursive: true, force: true });
     exists = false;
   }
+  const lowMemory = totalmem() <= 8 * 1024 ** 3;
   if (!exists) {
     if (!saved.initializing) {
       const entries = await readdir(join(limaHome, vm)).catch((error) => {
@@ -400,6 +309,7 @@ async function prepare(options, onComputerStart) {
         if (error.code !== 'ENOENT') throw error;
       });
     }
+    progress.step = 'create';
     status('preparing', 'Preparing your private computer…');
     saved.initializing = true;
     await saveState();
@@ -407,7 +317,9 @@ async function prepare(options, onComputerStart) {
       assets,
       imageDigest: manifest.guest.sha256,
       port: saved.port,
-      memory: Math.max(3, Math.min(6, Math.floor(totalmem() / 1024 ** 3 / 2))),
+      memory: lowMemory
+        ? '2560MiB'
+        : Math.max(3, Math.min(6, Math.floor(totalmem() / 1024 ** 3 / 2))),
       cpus: Math.max(2, Math.min(4, hostCpus().length)),
     });
     const configFile = join(controlRoot, 'computer.yaml');
@@ -427,9 +339,11 @@ async function prepare(options, onComputerStart) {
       config.mounts[0].writable !== false
     )
       throw new Error('The Nod computer has unexpected folder access.');
-    if (config.mounts[0].location !== assets) {
+    const shrinkMemory = lowMemory && ['3GiB', '4GiB'].includes(config.memory);
+    if (config.mounts[0].location !== assets || shrinkMemory) {
       const currentStatus = await runLima(['list', '--format', '{{.Status}}', vm]);
       if (currentStatus.trim() !== 'Stopped') {
+        progress.step = 'update';
         status('preparing', 'Stopping your local computer for the update…');
         await runLima(['stop', '--tty=false', vm], { timeout: 90_000 });
         signal?.throwIfAborted();
@@ -445,14 +359,17 @@ async function prepare(options, onComputerStart) {
         );
       }
       signal?.throwIfAborted();
-      config.mounts[0].location = assets;
-      config.images = [
-        {
-          location: join(assets, 'guest.img'),
-          arch: process.arch === 'x64' ? 'x86_64' : 'aarch64',
-          digest: `sha256:${manifest.guest.sha256}`,
-        },
-      ];
+      if (shrinkMemory) config.memory = '2560MiB';
+      if (config.mounts[0].location !== assets) {
+        config.mounts[0].location = assets;
+        config.images = [
+          {
+            location: join(assets, 'guest.img'),
+            arch: process.arch === 'x64' ? 'x86_64' : 'aarch64',
+            digest: `sha256:${manifest.guest.sha256}`,
+          },
+        ];
+      }
       const temporary = `${vmConfigPath}.${randomBytes(6).toString('hex')}.tmp`;
       await writeFile(temporary, JSON.stringify(config, null, 2), { mode: 0o600, flag: 'wx' });
       await rename(temporary, vmConfigPath);
@@ -481,6 +398,7 @@ async function prepare(options, onComputerStart) {
       );
     }
   }
+  progress.step = 'start';
   status('starting', 'Starting your private computer…');
   onComputerStart();
   await runLima(['start', '--tty=false', vm], { timeout: 600_000 });
@@ -493,6 +411,21 @@ async function prepare(options, onComputerStart) {
       { code: 'NOD_COMPUTER_PROTECTION_FAILED', details: error.details || error.stack },
     );
   }
+  let swap = false;
+  if (lowMemory)
+    try {
+      swap = !(await runLima(['shell', vm, 'sudo', 'bash', '-s'], { input: guestSwap })).includes(
+        'zram-missing',
+      );
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw Object.assign(
+        new Error(
+          'Nod could not turn on compressed memory in its private computer. Keep your app data and retry.',
+        ),
+        { code: 'NOD_COMPUTER_SWAP_FAILED', details: error.details || error.stack },
+      );
+    }
   if (saved.initializing !== false) {
     signal?.throwIfAborted();
     saved.initializing = false;
@@ -541,8 +474,10 @@ async function prepare(options, onComputerStart) {
     signal,
     status,
     prepareImage,
-    onStorageReady: options.onStorageReady,
+    database: options.database,
+    onMoved: options.onMoved,
     runtimeReady: runtimeAssets.done,
+    swap,
   });
 }
 
@@ -710,62 +645,36 @@ export async function replaceContainer(
   }
 }
 
-export async function finishRuntime({
-  dataRoot,
-  resourcesPath,
-  assets,
-  manifest,
+export function computerNames(dataRoot) {
+  const root = resolve(dataRoot);
+  const identity = createHash('sha256')
+    .update(process.platform === 'win32' ? root.toLowerCase() : root)
+    .digest('hex')
+    .slice(0, 12);
+  return {
+    workspace: `nod-workspace-${identity}`,
+    browser: `nod-browser-${identity}`,
+    postgres: `nod-postgres-${identity}`,
+  };
+}
+
+async function moveComputerDatabase({
+  database,
+  names,
   identity,
   saved,
-  controlRoot,
-  docker,
-  path,
   dockerEnvironment,
   runDocker,
-  runGuest,
+  image,
+  images,
   signal,
   status,
-  prepareImage,
-  onStorageReady,
-  runtimeReady,
+  lowMemory,
 }) {
-  status('starting', 'Preparing secure storage and tools…', 'storage');
-  const images = {};
-  const loadImage = (name) => {
-    images[name] = Promise.resolve().then(() => prepareImage?.(name));
-    images[name].catch(() => {});
-  };
-  loadImage('postgres');
-  const names = {
-    workspace: `nod-workspace-${identity}`,
-    browser: `nod-browser-${identity}`,
-    postgres: `nod-postgres-${identity}`,
-  };
-  for (const [role, subnet, bridge] of [
-    ['control', '172.31.80.0/24', 'nod-control'],
-    ['workspace', '172.31.81.0/24', 'nod-workspace'],
-    ['browser', '172.31.82.0/24', 'nod-browser'],
-  ]) {
-    const name = `nod-${role}-${identity}`;
-    await ensureNetwork(runDocker, { name, subnet, bridge });
-  }
-  await runGuest(protectNetworks);
-  const volumes = {
-    postgres: `nod-postgres-${identity}`,
-    browser: `nod-browser-${identity}`,
-    workspace: `nod-workspace-${identity}`,
-    tools: `nod-tools-${identity}`,
-  };
-  for (const volume of Object.values(volumes)) await runDocker(['volume', 'create', volume]);
-  const image = (name) => manifest.images.find((item) => item.name === name).id;
+  status('starting', 'Opening your saved data…', 'storage');
   await images.postgres;
-  loadImage('workspace');
-  loadImage('browser');
-  const storage = storageReady.get(resolve(dataRoot));
-  const port =
-    process.platform === 'win32' ? (storage?.port ?? (await availablePort())) : saved.port;
-  status('starting', 'Starting your database…', 'storage');
-  const postgres = await replaceContainer(
+  const port = process.platform === 'win32' ? await availablePort() : saved.port;
+  await replaceContainer(
     runDocker,
     names.postgres,
     image('postgres'),
@@ -775,7 +684,7 @@ export async function finishRuntime({
       '--publish',
       `127.0.0.1:${process.platform === 'win32' ? port : 54329}:5432`,
       '--memory',
-      '512m',
+      lowMemory ? '256m' : '512m',
       '--cpus',
       '1',
       '--env',
@@ -785,16 +694,11 @@ export async function finishRuntime({
       '--env',
       'POSTGRES_PASSWORD',
       '--volume',
-      `${volumes.postgres}:/var/lib/postgresql/data`,
+      `nod-postgres-${identity}:/var/lib/postgresql/data`,
     ],
-    {
-      env: { ...dockerEnvironment, POSTGRES_PASSWORD: saved.password },
-      remember: true,
-      reuse: storage?.postgres,
-    },
+    { env: { ...dockerEnvironment, POSTGRES_PASSWORD: saved.password } },
   );
-  const databaseUrl = `postgresql://nod:${saved.password}@127.0.0.1:${port}/nod`;
-  status('starting', 'Waiting for your database to be ready…', 'storage');
+  const source = `postgresql://nod:${saved.password}@127.0.0.1:${port}/nod`;
   try {
     await waitFor(
       () =>
@@ -814,80 +718,125 @@ export async function finishRuntime({
     const { default: pg } = await import('pg');
     await waitFor(
       async () => {
-        const client = new pg.Client({
-          connectionString: databaseUrl,
-          connectionTimeoutMillis: 5000,
-          query_timeout: 5000,
-        });
+        const client = new pg.Client({ connectionString: source, connectionTimeoutMillis: 5000 });
         try {
           await client.connect();
-          await client.query('SELECT 1');
         } finally {
           await client.end().catch(() => {});
         }
       },
-      { signal, attempts: 12, interval: 1000 },
+      { signal, attempts: 30, interval: 1000 },
     );
-  } catch (error) {
-    if (storage) storage.postgres = undefined;
-    signal?.throwIfAborted();
-    let details = [error.code, error.stack || error.message, error.details]
-      .filter(Boolean)
-      .join('\n')
-      .replaceAll(saved.password, '[redacted]');
-    let message = 'Nod could not connect to its local PostgreSQL database.';
-    let code = 'NOD_DATABASE_CONNECTION_FAILED';
-    if (process.platform === 'win32') {
-      const [inspection, readiness] = await Promise.allSettled([
+    status('starting', 'Moving your saved data to this computer…', 'storage');
+    await moveDatabase({
+      source,
+      target: database.url,
+      signal,
+      space: database.ensureSpace,
+      schema: (section) =>
         runDocker(
           [
-            'inspect',
-            '--format',
-            '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}',
+            'exec',
             names.postgres,
+            'pg_dump',
+            '--username',
+            'nod',
+            '--dbname',
+            'nod',
+            '--no-owner',
+            '--no-privileges',
+            `--section=${section}`,
           ],
-          { timeout: 10_000 },
+          { timeout: 300_000 },
         ),
-        runDocker(
-          ['exec', names.postgres, 'pg_isready', '-h', '127.0.0.1', '-U', 'nod', '-d', 'nod'],
-          { timeout: 10_000 },
-        ),
-      ]);
-      signal?.throwIfAborted();
-      const [state, exitCode, outOfMemory] =
-        inspection.status === 'fulfilled' ? inspection.value.trim().split(' ') : [];
-      details += `\n\nWSL container check:\n${
-        inspection.status === 'fulfilled'
-          ? inspection.value
-          : inspection.reason.details || inspection.reason.stack || inspection.reason.message
-      }\n\nWSL TCP check:\n${
-        readiness.status === 'fulfilled'
-          ? readiness.value
-          : readiness.reason.details || readiness.reason.stack || readiness.reason.message
-      }`;
-      if (outOfMemory === 'true') {
-        code = 'NOD_DATABASE_OUT_OF_MEMORY';
-        message =
-          'PostgreSQL stopped after it reached a memory limit. Close other apps before you retry.';
-      } else if (state && state !== 'running') {
-        code = 'NOD_DATABASE_STOPPED';
-        message = `PostgreSQL is not running in WSL (state: ${state}, exit code: ${exitCode}).`;
-      } else if (readiness.status === 'fulfilled') {
-        message = `PostgreSQL accepts TCP connections inside WSL, but Windows could not complete the database check at 127.0.0.1:${port}.`;
-      } else {
-        code = 'NOD_DATABASE_NOT_READY';
-        message = state
-          ? 'PostgreSQL does not answer TCP checks inside WSL.'
-          : 'Nod could not check PostgreSQL inside WSL.';
-      }
-    }
+    });
+  } catch (cause) {
+    signal?.throwIfAborted();
+    if (cause.code === 'NOD_DATABASE_STORAGE_FULL') throw cause;
     throw Object.assign(
       new Error(
-        `${message} Quit Nod and open it again. If this repeats${process.platform === 'win32' ? ', restart Windows' : ', restart your computer'}. Keep your app data.`,
+        'Nod could not move your saved data out of its private computer. Your data is unchanged. Select Try again.',
       ),
-      { code, details: details.replaceAll(saved.password, '[redacted]') },
+      {
+        code: 'NOD_DATABASE_MOVE_FAILED',
+        details: [cause.code, cause.stack || cause.message, cause.details]
+          .filter(Boolean)
+          .join('\n')
+          .replaceAll(saved.password, '[redacted]')
+          .replaceAll(database.password, '[redacted]'),
+      },
     );
   }
+  await database.moved();
+}
+
+export async function finishRuntime({
+  dataRoot,
+  resourcesPath,
+  assets,
+  manifest,
+  identity,
+  saved,
+  controlRoot,
+  docker,
+  path,
+  dockerEnvironment,
+  runDocker,
+  runGuest,
+  signal,
+  status,
+  prepareImage,
+  database,
+  onMoved,
+  runtimeReady,
+  memoryBytes = totalmem(),
+  swap = false,
+}) {
+  const lowMemory = memoryBytes <= 8 * 1024 ** 3;
+  status('starting', 'Preparing secure storage and tools…', 'storage');
+  const images = {};
+  const loadImage = (name) => {
+    images[name] = Promise.resolve().then(() => prepareImage?.(name));
+    images[name].catch(() => {});
+  };
+  const moving = database?.pendingMove === true;
+  if (moving) loadImage('postgres');
+  const names = computerNames(dataRoot);
+  for (const [role, subnet, bridge] of [
+    ['control', '172.31.80.0/24', 'nod-control'],
+    ['workspace', '172.31.81.0/24', 'nod-workspace'],
+    ['browser', '172.31.82.0/24', 'nod-browser'],
+  ]) {
+    const name = `nod-${role}-${identity}`;
+    await ensureNetwork(runDocker, { name, subnet, bridge });
+  }
+  await runGuest(protectNetworks);
+  const volumes = {
+    browser: `nod-browser-${identity}`,
+    workspace: `nod-workspace-${identity}`,
+    tools: `nod-tools-${identity}`,
+  };
+  for (const volume of Object.values(volumes)) await runDocker(['volume', 'create', volume]);
+  const image = (name) => manifest.images.find((item) => item.name === name).id;
+  if (moving) {
+    await moveComputerDatabase({
+      database,
+      names,
+      identity,
+      saved,
+      dockerEnvironment,
+      runDocker,
+      image,
+      images,
+      signal,
+      status,
+      lowMemory,
+    });
+    await onMoved?.();
+  }
+  await runDocker(['rm', '--force', names.postgres]).catch(() => {});
+  loadImage('workspace');
+  loadImage('browser');
   const wrapperRoot = join(controlRoot, 'bin');
   if (process.platform !== 'win32') {
     await mkdir(wrapperRoot, { recursive: true, mode: 0o700 });
@@ -920,109 +869,125 @@ exec "$docker" "$@"
       { mode: 0o700 },
     );
   }
-  const env = {
-    PATH:
-      process.platform === 'win32'
-        ? path
-        : [wrapperRoot, join(assets, 'docker-host/docker'), path].join(delimiter),
-    ...(process.platform === 'win32'
-      ? {
-          NOD_WSL_DISTRIBUTION: dockerEnvironment.NOD_WSL_DISTRIBUTION,
-          TEMP: dockerEnvironment.TEMP,
-          TMP: dockerEnvironment.TMP,
-        }
-      : {}),
-    DOCKER_HOST: dockerEnvironment.DOCKER_HOST,
-    DOCKER_CONFIG: dockerEnvironment.DOCKER_CONFIG,
-    DOCKER_CONTEXT: '',
-    NOD_DATA_ROOT: dataRoot,
-    BROWSER_CONTAINER: names.browser,
-    WORKSPACE_CONTAINER: names.workspace,
-    DATABASE_URL: databaseUrl,
-  };
   const runtime = {
-    env,
-    environment: env,
-    postgres,
-    port,
+    environment: {
+      PATH:
+        process.platform === 'win32'
+          ? path
+          : [wrapperRoot, join(assets, 'docker-host/docker'), path].join(delimiter),
+      ...(process.platform === 'win32'
+        ? {
+            NOD_WSL_DISTRIBUTION: dockerEnvironment.NOD_WSL_DISTRIBUTION,
+            TEMP: dockerEnvironment.TEMP,
+            TMP: dockerEnvironment.TMP,
+          }
+        : {}),
+      DOCKER_HOST: dockerEnvironment.DOCKER_HOST,
+      DOCKER_CONFIG: dockerEnvironment.DOCKER_CONFIG,
+      DOCKER_CONTEXT: '',
+    },
     close: () => stopRuntime({ dataRoot, resourcesPath }),
   };
   signal?.throwIfAborted();
-  await onStorageReady?.(runtime);
-  signal?.throwIfAborted();
-  status('starting', 'Preparing your workspace…', 'workspace');
-  await images.workspace;
-  await replaceContainer(
-    runDocker,
-    names.workspace,
-    image('workspace'),
-    [
+  const startContainers = async () => {
+    status('starting', 'Preparing your workspace…', 'workspace');
+    await images.workspace;
+    await replaceContainer(
+      runDocker,
+      names.workspace,
+      image('workspace'),
+      [
+        '--restart',
+        'unless-stopped',
+        '--network',
+        `nod-workspace-${identity}`,
+        '--init',
+        '--cap-drop',
+        'ALL',
+        '--security-opt',
+        'no-new-privileges:true',
+        '--pids-limit',
+        '1024',
+        '--memory',
+        lowMemory ? '1g' : '2g',
+        ...(lowMemory ? ['--memory-swap', '2g'] : []),
+        '--cpus',
+        '2',
+        '--volume',
+        `${volumes.workspace}:/workspace`,
+        '--volume',
+        `${volumes.tools}:/home/node`,
+        '--entrypoint',
+        '/usr/bin/sleep',
+      ],
+      { command: ['infinity'] },
+    );
+    status('starting', 'Preparing your browser…', 'browser');
+    await images.browser;
+    await replaceContainer(runDocker, names.browser, image('browser'), [
+      '--restart',
+      'unless-stopped',
       '--network',
-      `nod-workspace-${identity}`,
+      `nod-browser-${identity}`,
       '--init',
       '--cap-drop',
       'ALL',
       '--security-opt',
       'no-new-privileges:true',
+      '--read-only',
       '--pids-limit',
-      '1024',
+      '768',
       '--memory',
-      '2g',
+      lowMemory ? (swap ? '1536m' : '1g') : '2g',
+      ...(lowMemory && swap ? ['--memory-swap', '3g'] : []),
       '--cpus',
       '2',
+      '--shm-size',
+      '256m',
+      '--tmpfs',
+      `/tmp:size=${lowMemory ? '256m' : '1g'}`,
+      '--tmpfs',
+      '/home/node:uid=1000,gid=1000,mode=700,size=256m',
       '--volume',
-      `${volumes.workspace}:/workspace`,
-      '--volume',
-      `${volumes.tools}:/home/node`,
-      '--entrypoint',
-      '/usr/bin/sleep',
-    ],
-    { command: ['infinity'] },
-  );
-  status('starting', 'Preparing your browser…', 'browser');
-  await images.browser;
-  await replaceContainer(runDocker, names.browser, image('browser'), [
-    '--network',
-    `nod-browser-${identity}`,
-    '--init',
-    '--cap-drop',
-    'ALL',
-    '--security-opt',
-    'no-new-privileges:true',
-    '--read-only',
-    '--pids-limit',
-    '768',
-    '--memory',
-    '2g',
-    '--cpus',
-    '2',
-    '--shm-size',
-    '256m',
-    '--tmpfs',
-    '/tmp:size=1g',
-    '--tmpfs',
-    '/home/node:uid=1000,gid=1000,mode=700,size=256m',
-    '--volume',
-    `${volumes.browser}:/data`,
-  ]);
-  await waitFor(
-    async () => {
-      if (
-        (await runDocker(['inspect', '--format', '{{.State.Running}}', names.browser])) !== 'true'
-      )
-        throw Object.assign(new Error('Nod’s local browser stopped during setup. Try again.'), {
-          code: 'NOD_CONTAINER_STOPPED',
-        });
-      return runDocker([
-        'exec',
-        names.browser,
-        'node',
-        '-e',
-        'const s=require("node:net").connect("/data/control.sock");s.on("connect",()=>{s.end();process.exit(0)});s.on("error",(e)=>{console.error("The browser did not answer: "+e.message);process.exit(1)})',
-      ]);
-    },
-    { signal },
-  );
+      `${volumes.browser}:/data`,
+    ]);
+    await waitFor(
+      async () => {
+        for (const [name, label] of [
+          [names.workspace, 'workspace'],
+          [names.browser, 'local browser'],
+        ])
+          if ((await runDocker(['inspect', '--format', '{{.State.Running}}', name])) !== 'true')
+            throw Object.assign(new Error(`Nod’s ${label} stopped during setup. Try again.`), {
+              code: 'NOD_CONTAINER_STOPPED',
+            });
+        return runDocker([
+          'exec',
+          names.browser,
+          'node',
+          '-e',
+          'const s=require("node:net").connect("/data/control.sock");s.on("connect",()=>{s.end();process.exit(0)});s.on("error",(e)=>{console.error("The browser did not answer: "+e.message);process.exit(1)})',
+        ]);
+      },
+      { signal },
+    );
+  };
+  try {
+    await startContainers();
+  } catch (error) {
+    if (error.code !== 'NOD_CONTAINER_STOPPED') throw error;
+    status('starting', 'Repairing your private computer…', 'workspace');
+    await runDocker(['rm', '--force', names.workspace, names.browser]);
+    const damaged = new Set(
+      (await runDocker(['image', 'ls', '--quiet', '--no-trunc']))
+        .split('\n')
+        .filter((id) => id && id !== image('postgres')),
+    );
+    if (damaged.size) await runDocker(['image', 'rm', '--force', ...damaged]);
+    loadImage('workspace');
+    loadImage('browser');
+    await startContainers();
+  }
   await runtimeReady;
   await removeStaleImages(runDocker, runGuest, manifest).catch(() => {});
   status('ready', 'Your private computer is ready.', 'ready');
@@ -1033,35 +998,31 @@ export function prepareRuntime(options) {
   const key = resolve(options.dataRoot || options.root);
   if (!preparing.has(key)) {
     let computerMayBeRunning = false;
+    const progress = {};
     preparing.set(
       key,
       prepare(
-        {
-          ...options,
-          ...(options.onStorageReady
-            ? {
-                onStorageReady: async (runtime) => {
-                  await options.onStorageReady(runtime);
-                  storageReady.set(key, runtime);
-                },
-              }
-            : {}),
-        },
+        options,
         () => {
           computerMayBeRunning = true;
         },
+        progress,
       )
         .catch(async (error) => {
-          if (computerMayBeRunning && !storageReady.has(key)) {
+          if (error && typeof error === 'object') error.step ??= progress.step;
+          if (computerMayBeRunning) {
             try {
               await stopRuntime(options);
             } catch (cleanupError) {
               throw Object.assign(
-                new AggregateError([error, cleanupError], cleanupError.message, {
-                  cause: cleanupError,
-                }),
+                new AggregateError(
+                  [error, cleanupError],
+                  `${error.message} ${cleanupError.message}`,
+                  { cause: cleanupError },
+                ),
                 {
-                  code: cleanupError.code,
+                  code: error.code,
+                  step: error.step,
                   details: [
                     error.stack || error.message,
                     error.details,
@@ -1084,7 +1045,6 @@ export function prepareRuntime(options) {
 
 export async function stopRuntime(options) {
   await stopComputer(options);
-  storageReady.delete(resolve(options.dataRoot || options.root));
 }
 
 export async function removeProfile(options) {

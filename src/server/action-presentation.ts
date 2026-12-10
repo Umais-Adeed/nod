@@ -2,6 +2,7 @@ import { parseFragment, type DefaultTreeAdapterMap } from 'parse5';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { cutText } from '../shared/cut-text.ts';
+import { shorten } from '../shared/text.ts';
 
 const apps: Record<string, string> = {
   GMAIL: 'Gmail',
@@ -398,6 +399,7 @@ const tools: Record<string, string> = {
   'read source': 'Read a source',
   flights: 'Searched flights',
   browser: 'Used the browser',
+  'browser run': 'Used the browser',
   'sign in': 'Signed in',
   pay: 'Entered a card',
   'browser session': 'Opened a saved session',
@@ -470,7 +472,7 @@ const host = (origin: unknown) => {
   }
 };
 
-const quoted = (text: string) => `“${text.length > 80 ? `${cutText(text, 79)}…` : text}”`;
+const quoted = (text: string) => `“${shorten(text, 80)}”`;
 
 const dollarsOrNone = (value: unknown, label: string) =>
   value === null ? `no ${label}` : `${label} $${String(value)}`;
