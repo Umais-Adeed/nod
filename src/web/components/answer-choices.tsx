@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Radio } from '@base-ui/react/radio';
+import { RadioGroup } from '@base-ui/react/radio-group';
 import {
   choiceAnswerText,
   type AnswerChoices as AnswerChoicesValue,
@@ -7,7 +9,7 @@ import {
 import type { Message } from '../../shared/contracts';
 import { errorMessage } from '../lib/api';
 import { analyticsForCurrentSession, observeAnalyticsView } from '../lib/analytics';
-import { ArrowUp, Check, PenLine } from './icons';
+import { Check, PenLine } from './icons';
 
 export interface AnswerChoicesProps {
   choices: AnswerChoicesValue;
@@ -15,6 +17,7 @@ export interface AnswerChoicesProps {
   title: ReactNode;
   disabled?: boolean;
   onAnswer(text: string, answer: QuestionAnswer): Promise<boolean | 'unavailable'>;
+  onDismiss?(): Promise<boolean>;
 }
 
 type GivenAnswer = NonNullable<Message['choiceAnswer']>;
@@ -49,6 +52,7 @@ export function AnswerChoices({
   title,
   disabled = false,
   onAnswer,
+  onDismiss,
 }: AnswerChoicesProps) {
   const id = useId();
   const root = useRef<HTMLElement>(null);
@@ -64,7 +68,7 @@ export function AnswerChoices({
   const { multiple, options } = choices;
   const locked = disabled || busy;
   const typed = text.trim();
-  const picked = options.filter((option) => selected.includes(option.id));
+  const picked = options.filter((option) => selected.includes(option.id) && (multiple || !typed));
   const count = picked.length + (typed ? 1 : 0);
 
   useEffect(() => {
@@ -132,7 +136,42 @@ export function AnswerChoices({
   }
 
   function finish() {
-    void answer(multiple ? picked : [], typed);
+    void answer(picked, typed);
+  }
+
+  async function dismiss() {
+    if (locked || pending.current) return;
+    const focused = document.activeElement;
+    const message = root.current?.closest<HTMLElement>('[data-message-id]');
+    const restoreFocus = () => {
+      if (
+        message?.isConnected &&
+        (root.current?.contains(document.activeElement) ||
+          (document.activeElement === document.body && focused && !focused.isConnected))
+      )
+        message.focus({ preventScroll: true });
+    };
+    if (!onDismiss) {
+      restoreFocus();
+      setSubmitted('unavailable');
+      return;
+    }
+    pending.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const ok = await onDismiss();
+      if (ok) {
+        restoreFocus();
+        if (mounted.current) setSubmitted('unavailable');
+        return;
+      }
+      if (mounted.current) setError('Could not dismiss this prompt. Try again.');
+    } catch (cause) {
+      if (mounted.current) setError(errorMessage(cause));
+    }
+    pending.current = false;
+    if (mounted.current) setBusy(false);
   }
 
   if (submitted === 'unavailable' || !options.length) return <>{title}</>;
@@ -147,46 +186,88 @@ export function AnswerChoices({
       aria-labelledby={`${id}-question`}
       aria-busy={busy}
     >
-      <div className="choice-card-heading">
-        <div id={`${id}-question`} className="choice-card-title">
-          {title}
+      {(title || multiple) && (
+        <div className="choice-card-heading">
+          {title && (
+            <div id={`${id}-question`} className="choice-card-title">
+              {title}
+            </div>
+          )}
+          {multiple && (
+            <p className="choice-card-count" aria-live="polite">
+              {count ? `${count} selected` : 'Pick one or more'}
+            </p>
+          )}
         </div>
-        {multiple && (
-          <p className="choice-card-count" aria-live="polite">
-            {count ? `${count} selected` : 'Pick one or more'}
-          </p>
+      )}
+      <div
+        className="choice-card-list"
+        role={multiple ? 'group' : undefined}
+        aria-labelledby={multiple && title ? `${id}-question` : undefined}
+      >
+        {multiple ? (
+          options.map((option) => {
+            const on = picked.includes(option);
+            return (
+              <button
+                key={option.id}
+                type="button"
+                className="answer-choice choice-card-row"
+                data-chosen={on || undefined}
+                aria-pressed={on}
+                aria-disabled={locked}
+                onClick={() => {
+                  if (unavailable.current || pending.current) return;
+                  setError('');
+                  setSelected((current) =>
+                    on ? current.filter((value) => value !== option.id) : [...current, option.id],
+                  );
+                }}
+              >
+                <ChoiceMark multiple on={on} />
+                <ChoiceCopy label={choiceAnswerText([option])} />
+              </button>
+            );
+          })
+        ) : (
+          <RadioGroup
+            className="choice-card-options"
+            aria-labelledby={title ? `${id}-question` : undefined}
+            value={picked[0]?.id ?? null}
+            readOnly={locked}
+            onValueChange={(value: string | null) => {
+              if (!value || unavailable.current || pending.current) return;
+              setError('');
+              setText('');
+              setSelected([value]);
+            }}
+          >
+            {options.map((option) => {
+              const on = picked.includes(option);
+              return (
+                <Radio.Root
+                  key={option.id}
+                  value={option.id}
+                  nativeButton
+                  render={<button type="button" />}
+                  className="answer-choice choice-card-row"
+                  data-chosen={on || undefined}
+                >
+                  <ChoiceMark on={on} />
+                  <ChoiceCopy label={choiceAnswerText([option])} />
+                </Radio.Root>
+              );
+            })}
+          </RadioGroup>
         )}
-      </div>
-      <div className="choice-card-list" role="group" aria-labelledby={`${id}-question`}>
-        {options.map((option, index) => {
-          const on = selected.includes(option.id);
-          return (
-            <button
-              key={option.id}
-              type="button"
-              className="answer-choice choice-card-row"
-              aria-pressed={multiple ? on : undefined}
-              aria-disabled={locked}
-              onClick={() => {
-                if (unavailable.current || pending.current) return;
-                setError('');
-                if (!multiple) return void answer([option], '');
-                setSelected((current) =>
-                  on ? current.filter((value) => value !== option.id) : [...current, option.id],
-                );
-              }}
-            >
-              <ChoiceBadge index={index} on={on}>
-                {on ? <Check size={14} /> : undefined}
-              </ChoiceBadge>
-              <ChoiceCopy label={choiceAnswerText([option])} />
-            </button>
-          );
-        })}
         <div className="choice-card-row choice-card-input">
-          <ChoiceBadge on={multiple && Boolean(typed)}>
+          <span
+            className="choice-card-pen"
+            data-on={Boolean(typed) || undefined}
+            aria-hidden="true"
+          >
             <PenLine size={14} />
-          </ChoiceBadge>
+          </span>
           <input
             className="answer-choices-write"
             value={text}
@@ -204,42 +285,45 @@ export function AnswerChoices({
               finish();
             }}
           />
-          {!multiple && (
-            <button
-              type="button"
-              className="answer-choices-send choice-card-send"
-              aria-label="Send answer"
-              aria-hidden={!typed || undefined}
-              tabIndex={typed ? undefined : -1}
-              data-idle={!typed || undefined}
-              aria-disabled={locked}
-              onClick={finish}
-            >
-              <ArrowUp size={16} />
-            </button>
-          )}
         </div>
       </div>
-      {(multiple || error) && (
-        <div className="choice-card-footer">
-          {error && (
-            <p className="choice-card-error" role="alert">
-              {error}
-            </p>
-          )}
-          {multiple && (
-            <button
-              type="button"
-              className="answer-choices-done choice-card-done"
-              aria-disabled={locked || !count}
-              onClick={finish}
-            >
-              Done
-            </button>
-          )}
-        </div>
-      )}
+      <div className="choice-card-footer">
+        {error && (
+          <p className="choice-card-error" role="alert">
+            {error}
+          </p>
+        )}
+        <button
+          type="button"
+          className="choice-card-skip"
+          aria-disabled={locked || undefined}
+          onClick={() => void dismiss()}
+        >
+          Dismiss
+        </button>
+        <button
+          type="button"
+          className="answer-choices-done choice-card-done"
+          aria-disabled={locked || !count}
+          onClick={finish}
+        >
+          Send
+        </button>
+      </div>
     </section>
+  );
+}
+
+function ChoiceMark({ multiple, on }: { multiple?: boolean; on: boolean }) {
+  return (
+    <span
+      className="card-radio"
+      data-multiple={multiple || undefined}
+      data-on={on || undefined}
+      aria-hidden="true"
+    >
+      {on && <Check size={11} />}
+    </span>
   );
 }
 
@@ -254,24 +338,33 @@ export function ChoiceAnswer({
 }) {
   return (
     <section className="action-card action-card-settled choice-card" data-analytics-private>
-      <div className="choice-card-heading">
-        <div className="choice-card-title">{title}</div>
-      </div>
+      {title && (
+        <div className="choice-card-heading">
+          <div className="choice-card-title">{title}</div>
+        </div>
+      )}
       <div className="choice-card-list" role="group" aria-label="Your answer">
         {choices.options.map(
-          (option, index) =>
+          (option) =>
             answer.choiceIds.includes(option.id) && (
               <div key={option.id} className="choice-card-row choice-card-chosen">
-                <ChoiceBadge index={index} on />
+                <span
+                  className="choice-card-radio"
+                  data-multiple={choices.multiple || undefined}
+                  data-on
+                  aria-hidden="true"
+                >
+                  <Check size={11} />
+                </span>
                 <ChoiceCopy label={choiceAnswerText([option])} />
               </div>
             ),
         )}
         {answer.text && (
           <div className="choice-card-row choice-card-chosen">
-            <ChoiceBadge on>
+            <span className="choice-card-pen" data-on aria-hidden="true">
               <PenLine size={14} />
-            </ChoiceBadge>
+            </span>
             <span className="choice-card-written">{answer.text}</span>
           </div>
         )}

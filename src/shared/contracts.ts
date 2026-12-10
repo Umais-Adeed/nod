@@ -3,6 +3,7 @@ import type { TaskSuggestions } from './onboarding';
 import type { TrustBecause } from './trust';
 import type { AnswerChoices } from './answer-choices';
 import type { ModelIssue, ModelSelection, WorkKind } from './models';
+import type { ArtifactType } from './attachment-kind';
 export type TurnStatus = 'queued' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'cancelled';
 export interface Artifact {
   id: string;
@@ -11,13 +12,24 @@ export interface Artifact {
   size: number;
   url: string;
   source?: 'browser_screenshot' | 'sticker' | 'sticker-preview' | 'location' | 'contact';
+  version?: { id: string; version: number; title: string; type: ArtifactType };
+}
+export interface ArtifactVersion {
+  version: number;
+  createdAt: string;
+  artifact: Artifact;
+}
+export interface ArtifactEntry extends ArtifactVersion {
+  id: string;
+  title: string;
+  type: ArtifactType;
 }
 export type MessageReaction = string;
 export type AgentReactionResult =
   | { status: 'updated' | 'unchanged' }
   | {
       status: 'skipped';
-      reason: 'cooldown' | 'already_reacted' | 'unavailable' | 'unsupported' | 'delivery_failed';
+      reason: 'already_reacted' | 'unavailable' | 'unsupported' | 'delivery_failed';
     };
 export interface Message {
   id: string;
@@ -38,8 +50,16 @@ export interface Message {
   answerChoices?: AnswerChoices;
   answerChoicesPending?: boolean;
   choiceAnswer?: { choiceIds: string[]; text?: string };
+  interaction?: {
+    id: string;
+    status: 'open' | 'selected' | 'fulfilled' | 'superseded' | 'expired' | 'cancelled';
+    selectedOptionIds?: string[];
+    validUntil?: string;
+  };
   approval?: MessageApproval;
   cardAnswer?: true;
+  cardChoice?: true;
+  retryable?: boolean;
   work?: { kind: 'task' | 'schedule'; id: string; title: string; turnId?: string };
 }
 export type ApprovalState = 'pending' | 'working' | 'done' | 'declined' | 'expired' | 'uncertain';
@@ -54,6 +74,7 @@ export interface MessageApproval {
   fields?: Array<{ label: string; value: string }>;
   body?: string;
   bodyCut?: true;
+  cardQuestion?: string;
 }
 export interface SubmitMessageResponse {
   threadId: string;
@@ -67,7 +88,7 @@ export interface SubmitMessageResponse {
 export interface VerificationRequest {
   id: string;
   turnId: string;
-  kind: 'otp' | 'payment';
+  kind: 'payment';
 }
 export interface Turn {
   id: string;
@@ -190,35 +211,6 @@ export interface VaultImportResult {
   authenticatorKeys: number;
 }
 
-export interface VaultSession {
-  kind: 'session';
-  id: string;
-  label: string;
-  origin: string;
-  url: string;
-  state: 'pending' | 'saved' | 'needs_sign_in' | 'disconnecting';
-  checkedAt?: string;
-}
-export interface CredentialRequest {
-  id: string;
-  turnId: string;
-  origin: string;
-  label: string;
-  kind: 'identifier' | 'password' | 'otp' | 'method';
-  methods?: { id: string; label: string }[];
-  fields?: { kind: 'identifier' | 'password' | 'otp'; selector: string; label: string }[];
-  status: 'pending' | 'entering' | 'uncertain' | 'filled' | 'expired';
-  notEntered?: boolean;
-  savedEntries?: (VaultLoginEntry & { username: string })[];
-  username?: string;
-  passwordManager?: { name: string; account?: string };
-}
-export interface PasswordManagerLogin {
-  id: string;
-  title: string;
-  username: string;
-  website: string;
-}
 export interface Connection {
   canReconnect?: boolean;
   canRename?: boolean;
@@ -241,7 +233,6 @@ export interface Connection {
   description?: string;
   supportsTriggers?: boolean;
   accessPaths?: Array<{ id: string; kind: 'http' | 'mcp' | 'browser' | 'cli'; endpoint: string }>;
-  browserState?: 'pending' | 'saved' | 'needs_sign_in' | 'disconnecting';
   checkedAt?: string;
   browserUrl?: string;
 }
@@ -283,7 +274,14 @@ export interface AppState {
   messages: Message[];
   turns: Turn[];
   activity?: Activity[];
+  phoneOffer?: PhoneOffer;
+  sleepNotice?: true;
   configuration: Configuration;
+}
+export interface PhoneOffer {
+  turnId?: string;
+  messageId?: string;
+  channels: ChannelProvider[];
 }
 export interface MessageHistoryPage {
   messages: Message[];
@@ -310,6 +308,7 @@ export interface Task {
   status: TaskStatus;
   question: string | null;
   questionMessageId?: string | null;
+  finishMessageId?: string | null;
   browserHandoff?: boolean;
   waitingFor: TaskWait[];
   nextCheck: string | null;
@@ -360,6 +359,7 @@ export interface Schedule {
   nextRun: string | null;
   lastRun: ScheduleRun | null;
   activeRun: {
+    runId: string;
     turnId: string;
     status: 'queued' | 'running' | 'waiting';
     questionMessageId: string | null;
@@ -368,6 +368,7 @@ export interface Schedule {
   watch: string[] | null;
   model: ModelSelection | null;
   monthlyUsd: number | null;
+  runUsd: number | null;
 }
 export type ScheduleObservation = {
   sourceUrl: string;
@@ -388,6 +389,8 @@ export interface ScheduleRun {
   messageId: string | null;
   messagePreview: string | null;
   messageText: string | null;
+  attachmentMessageId: string | null;
+  quiet?: boolean;
   costUsd?: number | null;
 }
 export interface ScheduleHistory {
@@ -423,6 +426,8 @@ export interface ChannelLinkStatus {
     | 'failed';
   qr?: string;
   expiresAt?: string;
+  rescan?: boolean;
+  linkedAt?: string;
   accountHandle?: string;
   accountName?: string;
   error?: string;
@@ -434,14 +439,12 @@ export interface ChannelSetupSummary {
   accountName?: string;
   accountHandle?: string;
   mode?: 'polling' | 'webhook' | 'linked';
-  linkMode?: 'bot' | 'self-chat';
   connectionState?: ChannelLinkStatus['state'];
   webhookStatus?: 'registered' | 'manual_setup' | 'registration_pending';
   webhookUrl?: string;
   pairedUser?: string;
   pairedUsername?: string;
   allowedUserId?: string;
-  pairingCandidate?: { id: string; name: string; username?: string };
   pairingExpiresAt?: string;
 }
 export interface PaymentRequest {

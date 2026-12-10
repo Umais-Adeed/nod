@@ -11,6 +11,7 @@ export interface IntegrationConnectionBrowser {
       origin: string,
       native?: { returnPath: string },
     ) => Promise<string>,
+    app?: string,
   ): Promise<string>;
   owns(url: string): boolean;
   remote(url: string): string | undefined;
@@ -28,7 +29,6 @@ export type ConnectedApp = Pick<
   | 'supportsTriggers'
   | 'triggersEnabled'
   | 'triggerStatus'
-  | 'browserState'
   | 'checkedAt'
 > & { access: Array<'api' | 'http' | 'mcp' | 'browser' | 'cli'> };
 export interface IntegrationFile {
@@ -261,19 +261,28 @@ export interface IntegrationBackoff {
   status: number;
   code?: IntegrationConnectionError['code'];
 }
-export interface VerificationEmailQuery {
-  recipient: string;
-  senderDomain: string;
-  after: number;
-  before: number;
+export class ScheduledAppReadError extends Error {}
+export const scheduledReadRetryDelayMinMs = 15_000;
+export const scheduledReadRetryDelayMaxMs = 45_000;
+export function randomScheduledReadRetryDelayMs(random: () => number = Math.random): number {
+  return (
+    scheduledReadRetryDelayMinMs +
+    random() * (scheduledReadRetryDelayMaxMs - scheduledReadRetryDelayMinMs)
+  );
 }
-export interface VerificationEmail {
-  id: string;
-  receivedAt: number;
-  sender: string;
-  recipients: string[];
-  authenticatedDomain: string;
-  text: string;
+export async function awaitScheduledReadRetry(delayMs: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, delayMs);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      },
+      { once: true },
+    );
+  });
 }
 export interface SentEmail {
   from: string;
@@ -323,13 +332,14 @@ export interface IntegrationProvider {
     ownerId: string,
     url: string,
     signal?: AbortSignal,
-  ): Promise<{ pairingConfirmed: boolean }>;
+  ): Promise<{ pairingConfirmed: boolean; failed?: true }>;
   createSession(
     ownerId: string,
     accounts: Partial<Record<IntegrationService, string | string[]>>,
     signal?: AbortSignal,
   ): Promise<IntegrationSession>;
   deleteSession(id: string): Promise<void>;
+  supportsReconnect?(service: IntegrationService): boolean;
   reconnectAccount?(
     ownerId: string,
     service: IntegrationService,
@@ -348,11 +358,6 @@ export interface IntegrationProvider {
     authConfigId?: string;
   }>;
   deleteAccount(id: string, ownerId?: string): Promise<void>;
-  verificationEmails?(
-    accountId: string,
-    query: VerificationEmailQuery,
-    signal: AbortSignal,
-  ): Promise<VerificationEmail[] | undefined>;
   sentEmails?(accountId: string, signal: AbortSignal): Promise<SentEmail[]>;
   inboxSnippets?(accountId: string, signal: AbortSignal): Promise<InboxSnippet[]>;
   inboxThreads?(accountId: string, signal: AbortSignal): Promise<InboxThread[]>;

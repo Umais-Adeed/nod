@@ -29,6 +29,51 @@ export function rehypeMessageBreaks() {
   };
 }
 
+const directed = new Set([
+  'p',
+  'li',
+  'ul',
+  'ol',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'blockquote',
+  'table',
+  'td',
+  'th',
+]);
+
+function letters(node: Root | Element, count = { rtl: 0, ltr: 0 }) {
+  for (const child of node.children) {
+    if (child.type === 'text') {
+      for (const letter of child.value.match(/\p{L}/gu) ?? [])
+        if (
+          /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u.test(
+            letter,
+          )
+        )
+          count.rtl++;
+        else count.ltr++;
+    } else if (child.type === 'element' && child.tagName !== 'code' && child.tagName !== 'pre')
+      letters(child, count);
+  }
+  return count;
+}
+
+export function rehypeTextDirection() {
+  return (tree: Root) => {
+    visit(tree, 'element', (node) => {
+      if (node.tagName === 'pre' || node.tagName === 'code') return SKIP;
+      if (!directed.has(node.tagName)) return;
+      const { rtl, ltr } = letters(node);
+      if (rtl > ltr) node.properties = { ...node.properties, dir: 'rtl' };
+    });
+  };
+}
+
 export function rehypeDropBlankMessage() {
   return (tree: Root) => {
     if (tree.children.every((child) => child.type === 'text' && /^[\t\n\f\r ]*$/.test(child.value)))
@@ -56,8 +101,7 @@ export function rehypeLocalLinks() {
       }
       if (node.type !== 'text' || index === undefined || !parent) return;
       const parts: (Text | Element)[] = [];
-      const pattern =
-        /(?<![\w/:])\/(?:api\/artifacts|vault|credentials)\/[A-Za-z0-9_-]+(?:[?#][^\s<>"'\[\]()]+)?/g;
+      const pattern = /(?<![\w/:])\/api\/artifacts\/[A-Za-z0-9_-]+(?:[?#][^\s<>"'\[\]()]+)?/g;
       let cursor = 0;
       for (const match of node.value.matchAll(pattern)) {
         if (match.index > cursor)

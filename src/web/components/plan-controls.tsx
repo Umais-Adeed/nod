@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { ChevronDown, LoaderCircle, Pencil, Plus } from './icons';
-import type { Schedule } from '../../shared/contracts';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Toast } from '@base-ui/react/toast';
+import { LoaderCircle, Pencil, Plus } from './icons';
+import type { PhoneOffer, Schedule } from '../../shared/contracts';
 import {
   Button,
   Dialog,
@@ -12,10 +13,12 @@ import {
   Notice,
   Switch,
 } from './ui';
+import { PhoneOfferCard } from './phone-offer';
 import { SearchPicker, type PickerOption } from './search-picker';
 import { TimeZonePicker } from './time-zone-picker';
 import { api, ApiError, errorMessage, requestAccountVersion } from '../lib/api';
 import { pageDataCache } from '../lib/page-data-cache';
+import { navigate } from '../lib/navigation';
 import {
   reconcileSchedule,
   scheduleMatchesPatch,
@@ -46,66 +49,64 @@ async function patchSchedule(id: string, body: Record<string, unknown>) {
   return saved;
 }
 
-type Toast = { id: number; text: string; kind?: 'info' | 'error'; undo?(): void };
-let toast: Toast | null = null;
-const toastListeners = new Set<() => void>();
-function showToast(value: Toast | null) {
-  toast = value;
-  for (const listener of toastListeners) listener();
+type PlanNote = {
+  text: string;
+  kind?: 'info' | 'error';
+  undo?(): void;
+  phoneOffer?: PhoneOffer;
+};
+const planToasts = Toast.createToastManager<PlanNote>();
+function showToast(value: PlanNote | null) {
+  planToasts.close();
+  if (value)
+    planToasts.add({
+      description: value.text,
+      type: value.kind ?? 'success',
+      priority: value.kind === 'error' ? 'high' : 'low',
+      timeout: value.phoneOffer ? 0 : 6000,
+      data: value,
+    });
+}
+
+function PlanToasts() {
+  const { toasts } = Toast.useToastManager<PlanNote>();
+  return toasts.map((toast) => (
+    <Toast.Root key={toast.id} toast={toast}>
+      <div className={`notice notice-${toast.type}`}>
+        <Toast.Description render={<span />} />
+        {toast.data?.undo && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              showToast(null);
+              toast.data?.undo?.();
+            }}
+          >
+            Undo
+          </Button>
+        )}
+      </div>
+      {toast.data?.phoneOffer && (
+        <PhoneOfferCard
+          offer={toast.data.phoneOffer}
+          path="form"
+          viewKey={toast.id}
+          onAnswered={() => showToast(null)}
+        />
+      )}
+    </Toast.Root>
+  ));
 }
 
 export function PlanToast() {
-  const [held, setHeld] = useState(false);
-  const [visible, setVisible] = useState(() => document.visibilityState === 'visible');
-  useEffect(() => {
-    const change = () => setVisible(document.visibilityState === 'visible');
-    document.addEventListener('visibilitychange', change);
-    return () => document.removeEventListener('visibilitychange', change);
-  }, []);
-  const value = useSyncExternalStore(
-    (listener) => {
-      toastListeners.add(listener);
-      return () => toastListeners.delete(listener);
-    },
-    () => toast,
-    () => null,
-  );
-  useEffect(() => {
-    if (!value || held || !visible) return;
-    const timer = setTimeout(() => {
-      if (toast?.id === value.id) showToast(null);
-    }, 6000);
-    return () => clearTimeout(timer);
-  }, [value, held, visible]);
   useEffect(() => () => showToast(null), []);
   return (
-    <div
-      className="plan-toast"
-      onPointerEnter={() => setHeld(true)}
-      onPointerLeave={() => setHeld(false)}
-      onFocus={() => setHeld(true)}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setHeld(false);
-      }}
-    >
-      {value && (
-        <Notice kind={value.kind ?? 'success'}>
-          <span>{value.text}</span>
-          {value.undo && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                showToast(null);
-                value.undo!();
-              }}
-            >
-              Undo
-            </Button>
-          )}
-        </Notice>
-      )}
-    </div>
+    <Toast.Provider toastManager={planToasts}>
+      <Toast.Viewport className="plan-toast">
+        <PlanToasts />
+      </Toast.Viewport>
+    </Toast.Provider>
   );
 }
 
@@ -129,7 +130,6 @@ export function useDirectChange(id: string) {
     setUncertain(false);
     setRetryable(false);
     showToast({
-      id: Date.now(),
       text: note,
       ...(undo
         ? {
@@ -163,14 +163,14 @@ export function useDirectChange(id: string) {
       pending.current = null;
       setUncertain(false);
       setRetryable(false);
-      showToast({ id: Date.now(), text: conflict, kind: 'info' });
+      showToast({ text: conflict, kind: 'info' });
       return conflict;
     }
     const canRetry = checked && current?.revision === expectedRevision;
     pending.current = change;
     setUncertain(true);
     setRetryable(canRetry);
-    showToast({ id: Date.now(), text: canRetry ? retryText : unknownText, kind: 'info' });
+    showToast({ text: canRetry ? retryText : unknownText, kind: 'info' });
     return canRetry ? retryText : unknownText;
   }
   async function apply(
@@ -193,7 +193,7 @@ export function useDirectChange(id: string) {
       if (cause instanceof ApiError && cause.status === 409)
         void pageDataCache.refresh(schedulesPath, true);
       const error = errorMessage(cause);
-      showToast({ id: Date.now(), text: error, kind: 'error' });
+      showToast({ text: error, kind: 'error' });
       return error;
     } finally {
       working.current = false;
@@ -328,24 +328,22 @@ export function ScheduleEditor({
         if (!change.busy) setEditing(open ? { ...schedule } : null);
       }}
     >
-      <DialogTrigger asChild>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={change.busy}
-          aria-label={`Edit schedule ${schedule.title}`}
-        >
-          <Pencil size={16} aria-hidden="true" />
-          Edit schedule
-        </Button>
+      <DialogTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={change.busy}
+            aria-label={`Edit schedule ${schedule.title}`}
+          />
+        }
+      >
+        <Pencil size={16} aria-hidden="true" />
+        Edit schedule
       </DialogTrigger>
       {editing && (
-        <DialogContent
-          className="schedule-editor-dialog"
-          aria-describedby={undefined}
-          aria-busy={change.busy}
-        >
+        <DialogContent className="schedule-editor-dialog" aria-busy={change.busy}>
           <DialogTitle>Edit schedule</DialogTitle>
           <ScheduleEditorForm schedule={editing} change={change} onClose={() => setEditing(null)} />
         </DialogContent>
@@ -735,21 +733,24 @@ function TaskScheduleForm({
     setError('');
     let unconfirmed = false;
     try {
-      const saved = await api<Schedule>('/api/schedules', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: draft.title.trim(),
-          prompt: draft.prompt.trim(),
-          kind: 'recurring',
-          cron: scheduleExpression(frequency, time, day),
-          timeZone,
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
+      const { phoneOffer, ...saved } = await api<Schedule & { phoneOffer?: PhoneOffer }>(
+        '/api/schedules',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            title: draft.title.trim(),
+            prompt: draft.prompt.trim(),
+            kind: 'recurring',
+            cron: scheduleExpression(frequency, time, day),
+            timeZone,
+          }),
+          signal: AbortSignal.timeout(10000),
+        },
+      );
       pageDataCache.update<Schedule[]>('/api/schedules', (items) => [saved, ...(items ?? [])]);
       void pageDataCache.refresh('/api/schedules', true);
       if (mounted.current) {
-        showToast({ id: Date.now(), text: `Scheduled ${saved.title}.` });
+        showToast({ text: `Scheduled ${saved.title}.`, phoneOffer });
         onCreated();
       }
     } catch (cause) {
@@ -900,7 +901,8 @@ function TaskScheduleForm({
             size="sm"
             onClick={() => {
               void pageDataCache.refresh('/api/schedules', true);
-              onCreated();
+              onClose();
+              navigate('/tasks');
             }}
           >
             View schedules
@@ -934,58 +936,6 @@ export function ScheduleTask({ taskId, onCreated }: { taskId: string; onCreated?
         Schedule task
       </Button>
     </div>
-  );
-}
-
-export function PlanDetails({
-  label,
-  summary,
-  children,
-  actions,
-  open: expanded,
-  onOpenChange,
-}: {
-  label: string;
-  summary?: ReactNode;
-  children: ReactNode;
-  actions?: ReactNode;
-  open?: boolean;
-  onOpenChange?(open: boolean): void;
-}) {
-  const [opened, setOpen] = useState(false);
-  const open = expanded ?? opened;
-  const id = useId();
-  return (
-    <>
-      {!open && summary && <p className="saved-plan-summary">{summary}</p>}
-      <div
-        className="saved-plan-details"
-        id={id}
-        data-open={open}
-        aria-hidden={!open}
-        inert={!open}
-      >
-        <div className="saved-plan-details-content">{children}</div>
-      </div>
-      <div className="saved-plan-footer">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="saved-plan-more"
-          aria-expanded={open}
-          aria-controls={id}
-          aria-label={`${open ? 'Hide' : 'See'} details for ${label}`}
-          onClick={() => {
-            setOpen(!open);
-            onOpenChange?.(!open);
-          }}
-        >
-          {open ? 'Hide details' : 'See details'}
-          <ChevronDown size={16} aria-hidden="true" />
-        </Button>
-        {actions && <div className="saved-plan-actions">{actions}</div>}
-      </div>
-    </>
   );
 }
 

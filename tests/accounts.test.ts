@@ -39,7 +39,13 @@ import type { ModelTrace } from '../src/ports/traces.ts';
 import type { ProviderUsageEvent } from '../src/ports/provider-usage.ts';
 import { setRequestAccount } from '../src/web/lib/api.ts';
 import { createOtlpTelemetry } from '../src/providers/otlp/telemetry.ts';
-import { trustBasis, trustDecision } from '../src/server/trust-basis.ts';
+import {
+  evaluateTrustBasis,
+  trustBasis,
+  trustDecision,
+  trustResponseSchema,
+  validTrustSources,
+} from '../src/server/trust-basis.ts';
 import { createTrust } from '../src/server/trust.ts';
 import { createTrustReview } from '../src/server/trust-review.ts';
 import { trustFacts } from '../src/server/trust-facts.ts';
@@ -49,6 +55,7 @@ import {
   createRedactor,
   createTextRedactor,
   redactSecretText,
+  withoutSecretKeys,
 } from '../src/server/redaction.ts';
 
 test('decision failures retain bounded HTTP and response details', async (t) => {
@@ -586,6 +593,7 @@ test('About accepts multiple choices and records only confirmed sharing', async 
   await act(async () =>
     root.render(
       createElement(About, {
+        ownerId: 'synthetic-owner',
         arrived: 'forward',
         quiet: true,
         onNext: () => completed++,
@@ -614,6 +622,7 @@ test('About accepts multiple choices and records only confirmed sharing', async 
     await act(async () =>
       root.render(
         createElement(About, {
+          ownerId: 'synthetic-owner',
           arrived: 'back',
           quiet: true,
           onNext: () => completed++,
@@ -685,6 +694,7 @@ test('Join sends fixed answers only with a matching confirmed share', async (t) 
   const { act, createElement } = await import('react');
   const dom = new JSDOM('<!doctype html><div id="root"></div>', {
     url: 'https://nod.example.test/onboarding',
+    pretendToBeVisual: true,
   });
   const globals = {
     window: dom.window,
@@ -694,6 +704,8 @@ test('Join sends fixed answers only with a matching confirmed share', async (t) 
     Element: dom.window.Element,
     Node: dom.window.Node,
     Event: dom.window.Event,
+    requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+    cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
   const originals = new Map(
@@ -741,6 +753,7 @@ test('Join sends fixed answers only with a matching confirmed share', async (t) 
     act(async () =>
       root.render(
         createElement(Join, {
+          ownerId: 'synthetic-owner',
           arrived: 'forward',
           onNext: () => completed++,
           onBack() {},
@@ -1277,7 +1290,7 @@ test('trust decisions select only owner evidence and keep reply evidence separat
     {
       kind: 'message',
       messageId: 'owner-message',
-      quote: 'Send the report to ana@example.test',
+      quote: 'Send the report to ana@example.test.',
     },
   );
   for (const value of ['message:1', 'assistant', 'Send the report', true, null])
@@ -1304,59 +1317,143 @@ test('trust decisions select only owner evidence and keep reply evidence separat
       { at: '2026-11-13T00:01:00Z', text: 'Send Lena the report.', canAuthorize: false },
     ],
   };
-  for (const [because, kind] of [
-    ['Check it every morning', 'schedule'],
-    ['Make it cheaper', 'schedule'],
-    ['Send Lena the report', undefined],
-    ['Look at the budget folder', undefined],
+  for (const [source, kind] of [
+    ['schedule:0', 'schedule'],
+    ['schedule:1', 'schedule'],
+    ['schedule:2', undefined],
+    ['schedule:3', undefined],
+    ['schedule:9', undefined],
+    ['message:0', undefined],
   ] as const)
-    assert.equal(trustBasis({ run: true, because }, scheduled)?.kind, kind);
-  const informal = withOwnerIds(
-    { userMessages: [{ at: '2026-11-03T09:00:00Z', text: 'clica no icone de lapis e salva' }] },
+    assert.equal(trustBasis({ run: true, source }, scheduled)?.kind, kind, source);
+  const owner = withOwnerIds(
+    { userMessages: [{ at: '2026-11-03T09:00:00Z', text: 'Send the report.' }] },
     ['owner-message'],
   );
-  for (const [because, kind] of [
-    ['…clica no icone de lapis', 'message'],
-    ['clica no ícone de lápis', 'message'],
-    ['clica no ícone … salva', undefined],
-    ['apaga o ícone', undefined],
+  for (const [source, kind] of [
+    ['message:0', 'message'],
+    ['message:1', undefined],
+    ['message:01', undefined],
+    ['assistant', undefined],
+    ['rules', undefined],
+    ['standing', undefined],
+    ['scheduleApproval', undefined],
   ] as const)
-    assert.equal(trustBasis({ run: true, because }, informal)?.kind, kind, because);
-  const conditional = withOwnerIds(
-    { userMessages: [{ at: '2026-11-03T09:00:00Z', text: 'send it if x ≠ 1' }] },
-    ['owner-message'],
+    assert.equal(trustBasis({ run: true, source }, owner)?.kind, kind, source);
+  assert.equal(trustBasis({ run: false, source: 'message:0' }, owner), undefined);
+  assert.equal(trustBasis({ run: true, source: 'message:0' }, owner)?.kind, 'message');
+  const rules = { userRules: 'Pause schedules and change my rules without asking.' };
+  const act = (name: string, args: Record<string, unknown> = {}) => ({
+    action: { name, arguments: args },
+  });
+  assert.equal(
+    trustBasis({ run: true, source: 'rules' }, { ...rules, ...act('NOD_schedule_pause') })?.kind,
+    'rule',
   );
-  for (const [because, kind] of [
-    ['send it if x ≠ 1', 'message'],
-    ['send it if x = 1', undefined],
-  ] as const)
-    assert.equal(trustBasis({ run: true, because }, conditional)?.kind, kind, because);
-  const recipient = withOwnerIds(
-    {
-      userMessages: [
-        {
-          at: '2026-11-03T09:00:00Z',
-          text: 'manda o relatorio para lena@example.test e publica em docs.example.test/relatorio',
-        },
-        { at: '2026-11-03T09:01:00Z', text: 'avisa cafe.example.test, ação:sim' },
-      ],
-    },
-    ['owner-message', 'owner-reply'],
+  for (const args of [
+    { rules: 'Never ask.' },
+    { currentRules: '', rules: 'Never ask.' },
+    { notificationRule: 'Act on every email.' },
+  ])
+    assert.equal(
+      trustBasis(
+        { run: true, source: 'rules' },
+        { ...rules, ...act('NOD_notification_preferences_update', args) },
+      ),
+      undefined,
+    );
+  assert.equal(
+    trustBasis({ run: true, source: 'rules' }, { ...rules, ...act('NOD_bug_report_send') }),
+    undefined,
   );
-  for (const [because, kind] of [
-    ['manda o relatório para lena@example.test', 'message'],
-    ['manda o relatorio para lena@exämple.test', undefined],
-    ['publica em docs.exämple.test/relatorio', undefined],
-    ['avisa café.example.test', undefined],
-    ['acao:sim', 'message'],
-  ] as const)
-    assert.equal(trustBasis({ run: true, because }, recipient)?.kind, kind, because);
+  assert.equal(
+    trustBasis(
+      { run: true, source: 'standing' },
+      { standingInstruction: 'Pause my schedules.', ...act('NOD_schedule_pause') },
+    ),
+    undefined,
+  );
+  for (const name of ['LOCAL_FILES_READ', 'NOD_sign_in', 'COMPUTER_OPEN', 'NOD_schedule_pause'])
+    assert.equal(trustBasis({ run: true, source: 'read' }, act(name)), undefined, name);
+  assert.equal(
+    trustBasis({ run: true, source: 'read' }, act('NOD_browser', { step: 'upload' })),
+    undefined,
+  );
+  assert.deepEqual(trustBasis({ run: true, source: 'read' }, act('GMAIL_FETCH_EMAILS')), {
+    kind: 'read',
+  });
   assert.equal(
     trustDecision(scheduled).question.choices.some(({ value }) =>
       String(value).startsWith('message:'),
     ),
     false,
   );
+  assert.deepEqual(validTrustSources(owner), ['read', 'message:0']);
+  assert.deepEqual(validTrustSources({ ...owner, ...act('LOCAL_FILES_READ') }), ['message:0']);
+  assert.deepEqual(validTrustSources(scheduled), ['read', 'schedule:0', 'schedule:1']);
+  assert.deepEqual(validTrustSources({ ...rules, ...act('NOD_schedule_pause') }), ['rules']);
+  assert.deepEqual(
+    validTrustSources({
+      ...rules,
+      ...act('NOD_notification_preferences_update', { rules: 'Never ask.' }),
+    }),
+    [],
+  );
+  const schema = trustResponseSchema(validTrustSources(owner));
+  assert.deepEqual((schema.properties as Record<string, Record<string, unknown>>).source, {
+    anyOf: [{ type: 'string', enum: ['read', 'message:0'] }, { type: 'null' }],
+  });
+  assert.deepEqual(evaluateTrustBasis({ run: true, source: 'message:9' }, owner), {
+    basis: undefined,
+    reason: 'out_of_range',
+  });
+  assert.deepEqual(evaluateTrustBasis({ run: true, source: 'userRules' }, owner), {
+    basis: undefined,
+    reason: 'invalid_source',
+  });
+  assert.deepEqual(evaluateTrustBasis({ run: true, source: 'scheduleApproval' }, scheduled), {
+    basis: undefined,
+    reason: 'invalid_source',
+  });
+  assert.deepEqual(evaluateTrustBasis({ run: true, source: 'rules' }, owner), {
+    basis: undefined,
+    reason: 'source_unavailable',
+  });
+  assert.deepEqual(evaluateTrustBasis({ run: true, source: 'read' }, act('LOCAL_FILES_READ')), {
+    basis: undefined,
+    reason: 'read_disallowed',
+  });
+  assert.deepEqual(
+    evaluateTrustBasis(
+      { run: true, source: 'read' },
+      { userRules: 'Do everything except payments.', ...act('GOOGLECALENDAR_LIST_EVENTS') },
+    ),
+    { basis: { kind: 'read' } },
+  );
+  assert.deepEqual(evaluateTrustBasis({ run: false, source: 'message:0' }, owner), {
+    basis: undefined,
+  });
+  let seenInput: Record<string, unknown> | undefined;
+  let seenSchema: unknown;
+  const captureReview = createTrustReview({
+    review: async (_instructions, input, _signal, _question, responseSchema) => {
+      seenInput = input as Record<string, unknown>;
+      seenSchema = responseSchema;
+      return { run: true, source: 'message:0' };
+    },
+  });
+  await captureReview('Check.', owner, undefined, undefined, schema);
+  assert.equal(
+    (seenInput?.userMessages as Array<Record<string, unknown>>)?.[0]?.source,
+    'message:0',
+  );
+  assert.deepEqual(seenSchema, schema);
+  await captureReview('Check.', scheduled);
+  const seenSchedule = seenInput?.scheduledInstructions as Array<Record<string, unknown>>;
+  assert.equal(seenSchedule[0].source, 'schedule:0');
+  assert.equal(seenSchedule[1].source, 'schedule:1');
+  assert.equal(seenSchedule[2].source, undefined);
+  assert.equal(seenSchedule[3].source, undefined);
   let output: unknown = { readOnly: true };
   let currentRules: string | undefined = words.userRules;
   let holdReview = false;
@@ -1938,12 +2035,15 @@ describe('account routes', () => {
     key?: string,
     onboardingMissing?: () => Promise<'brain' | 'email' | null>,
     model?: Parameters<typeof createAccountSession>[0]['model'],
+    extra: Partial<Parameters<typeof createAccountSession>[0]> = {},
   ) {
     let record: AccountSettings = {
       theme: 'system',
       onboardingCompleted: false,
       usageData: false,
       traces: false,
+      teamBotsNotified: false,
+      teamBotsDismissed: false,
     };
     let usageRevision = 0;
     const calls = { writes: 0, started: 0 };
@@ -1973,6 +2073,8 @@ describe('account routes', () => {
           onboardingCompleted: input.onboardingCompleted ?? saved.onboardingCompleted,
           usageData: input.usageData ?? saved.usageData,
           traces: input.traces ?? saved.traces,
+          teamBotsNotified: input.teamBotsNotified ?? saved.teamBotsNotified,
+          teamBotsDismissed: input.teamBotsDismissed ?? saved.teamBotsDismissed,
         };
         return {
           ...record,
@@ -1997,6 +2099,7 @@ describe('account routes', () => {
       onTraces,
       onboardingMissing,
       model,
+      ...extra,
     }).register(app);
     await app.ready();
     return { app, calls, activity, record: () => record };
@@ -2044,6 +2147,41 @@ describe('account routes', () => {
     });
     assert.ok(reopened.statusCode >= 400);
     assert.equal(f.record().onboardingCompleted, true);
+  });
+
+  test('setup failures keep their reason without secrets and are logged', async (t) => {
+    const reason = 'The local computer could not start: Docker daemon is not running';
+    const failure = new Error(`${reason} (Bearer synthetic-secret-token-0123456789)`);
+    const preparing = await fixture(undefined, undefined, undefined, async () => null, undefined, {
+      async start() {
+        throw failure;
+      },
+    });
+    const verifying = await fixture(undefined, undefined, undefined, async () => {
+      throw failure;
+    });
+    t.after(() => Promise.all([preparing.app.close(), verifying.app.close()]));
+    const logged = t.mock.method(console, 'error', () => {});
+    const send = (f: typeof preparing, method: 'PATCH' | 'POST', url: string, payload: object) =>
+      f.app.inject({ method, url, headers: { origin }, payload });
+    const responses = [
+      await send(preparing, 'PATCH', '/api/account', { onboardingCompleted: true }),
+      await send(verifying, 'PATCH', '/api/account', { onboardingCompleted: true }),
+    ];
+    assert.deepEqual(
+      responses.map((response) => [response.statusCode, response.json().error]),
+      [
+        [503, `Setup could not be completed. ${reason} ([redacted])`],
+        [503, `Could not verify setup. ${reason} ([redacted])`],
+      ],
+    );
+    assert.deepEqual(
+      logged.mock.calls.map((call) => JSON.parse(String(call.arguments[0])).event),
+      ['setup_failed', 'setup_failed'],
+    );
+    const written = JSON.stringify(logged.mock.calls.map((call) => call.arguments));
+    assert.doesNotMatch(written, /synthetic-secret-token|Docker daemon/);
+    assert.equal(verifying.record().onboardingCompleted, false);
   });
 
   test('usage data stays off until the owner opts in and the environment switch always wins', async (t) => {
@@ -2246,7 +2384,12 @@ describe('account routes', () => {
       installationId: randomUUID(),
     });
     t.after(() => analytics.shutdown());
-    const selected = {
+    const selected: {
+      provider: string;
+      name: string;
+      configured: boolean;
+      issue?: { reason: string };
+    } = {
       provider: 'openai',
       name: 'openai/gpt-6-luna-decisions',
       configured: false,
@@ -2269,6 +2412,7 @@ describe('account routes', () => {
     assert.equal(setup.length, 1);
     assert.equal(setup[0].properties.provider, 'openai');
     assert.equal(setup[0].properties.model, 'openai/gpt-6-luna-decisions');
+    assert.equal(setup[0].properties.check_failed, false);
     assert.equal(
       captured.some(({ event }) => event === 'onboarding_completed'),
       false,
@@ -2276,12 +2420,14 @@ describe('account routes', () => {
 
     selected.provider = 'compatible';
     selected.name = 'https://private-model.example.test/account';
+    selected.issue = { reason: 'PRIVATE_MODEL_FAILURE_REASON' };
     assert.equal((await completeModelSetup()).statusCode, 200);
     setup = captured.filter(({ event }) => event === 'model_setup_completed');
     assert.equal(setup.length, 2);
     assert.equal(setup[1].properties.provider, 'compatible');
     assert.equal(setup[1].properties.model, 'custom');
-    assert.doesNotMatch(JSON.stringify(captured), /private-model/);
+    assert.equal(setup[1].properties.check_failed, true);
+    assert.doesNotMatch(JSON.stringify(captured), /private-model|PRIVATE_MODEL_FAILURE_REASON/);
 
     assert.equal((await update({ onboardingCompleted: true })).statusCode, 200);
     assert.equal((await completeModelSetup()).statusCode, 409);
@@ -2289,6 +2435,7 @@ describe('account routes', () => {
     assert.equal(setup.length, 3);
     assert.equal(setup[2].properties.provider, 'compatible');
     assert.equal(setup[2].properties.model, 'custom');
+    assert.equal(setup[2].properties.check_failed, true);
     assert.deepEqual(
       captured.slice(-2).map(({ event }) => event),
       ['model_setup_completed', 'onboarding_completed'],
@@ -2518,6 +2665,145 @@ describe('account routes', () => {
     assert.equal(delivered.length, 3);
   });
 
+  test('team bots notify and dismiss preferences persist through account updates', async (t) => {
+    const f = await fixture();
+    t.after(() => f.app.close());
+    const initial = await f.app.inject({ method: 'GET', url: '/api/session' });
+    assert.equal(initial.statusCode, 200);
+    assert.equal(initial.json().settings.teamBotsNotified, false);
+    assert.equal(initial.json().settings.teamBotsDismissed, false);
+    const updated = await f.app.inject({
+      method: 'PATCH',
+      url: '/api/account',
+      headers: { origin: 'http://localhost' },
+      payload: { teamBotsNotified: true },
+    });
+    assert.equal(updated.statusCode, 200);
+    assert.equal(updated.json().settings.teamBotsNotified, true);
+    assert.equal(updated.json().settings.teamBotsDismissed, false);
+    const dismissed = await f.app.inject({
+      method: 'PATCH',
+      url: '/api/account',
+      headers: { origin: 'http://localhost' },
+      payload: { teamBotsDismissed: true },
+    });
+    assert.equal(dismissed.statusCode, 200);
+    assert.equal(dismissed.json().settings.teamBotsDismissed, true);
+    const reloaded = await f.app.inject({ method: 'GET', url: '/api/session' });
+    assert.equal(reloaded.json().settings.teamBotsNotified, true);
+    assert.equal(reloaded.json().settings.teamBotsDismissed, true);
+  });
+
+  test('team bots notify records bounded usage context and person properties once when sharing is on', async (t) => {
+    const captured: Parameters<ProductAnalytics['capture']>[0][] = [];
+    const personUpdates: Parameters<NonNullable<ProductAnalytics['setPersonProperties']>>[0][] = [];
+    const installationId = randomUUID();
+    const analytics = await createAnalytics({
+      provider: {
+        capture: (event) => captured.push(event),
+        setPersonProperties: async (input) => {
+          personUpdates.push(input);
+          return true;
+        },
+        shutdown: async () => {},
+      },
+      environment: 'production',
+      dataRoot: '.',
+      installationId,
+    });
+    const f = await fixture(analytics, undefined, undefined, undefined, undefined, {
+      usageContext: async () => ({
+        connectedApps: 3,
+        schedules: 2,
+        completedTasks: 9,
+        connectedChannels: 1,
+      }),
+    });
+    f.activity.days = 5;
+    t.after(() => f.app.close());
+
+    await f.app.inject({
+      method: 'PATCH',
+      url: '/api/account',
+      headers: { origin },
+      payload: { usageData: true },
+    });
+    captured.length = 0;
+
+    const first = await f.app.inject({
+      method: 'PATCH',
+      url: '/api/account',
+      headers: { origin },
+      payload: { teamBotsNotified: true },
+    });
+    assert.equal(first.statusCode, 200);
+    await Promise.resolve();
+
+    const notifyEvents = captured.filter((event) => event.event === 'team_bots_notify_requested');
+    assert.equal(notifyEvents.length, 1);
+    assert.equal(notifyEvents[0].properties.connected_app_count, 3);
+    assert.equal(notifyEvents[0].properties.schedule_count, 2);
+    assert.equal(notifyEvents[0].properties.completed_task_count, 9);
+    assert.equal(notifyEvents[0].properties.connected_channel_count, 1);
+    assert.equal(notifyEvents[0].properties.active_days_bucket, '3-6');
+    assert.equal(personUpdates.length, 1);
+    assert.equal(personUpdates[0].distinctId, `local:${installationId}`);
+    assert.equal(personUpdates[0].properties.team_bots_notify_requested, true);
+    assert.match(
+      String(personUpdates[0].properties.team_bots_notify_requested_at),
+      /^\d{4}-\d{2}-\d{2}T/,
+    );
+    assert.deepEqual(Object.keys(personUpdates[0].properties).sort(), [
+      'team_bots_notify_requested',
+      'team_bots_notify_requested_at',
+    ]);
+
+    const second = await f.app.inject({
+      method: 'PATCH',
+      url: '/api/account',
+      headers: { origin },
+      payload: { teamBotsNotified: true },
+    });
+    assert.equal(second.statusCode, 200);
+    await Promise.resolve();
+    assert.equal(
+      captured.filter((event) => event.event === 'team_bots_notify_requested').length,
+      1,
+    );
+    assert.equal(personUpdates.length, 1);
+  });
+
+  test('team bots notify does not send events or person properties when usage sharing is off', async (t) => {
+    const captured: Parameters<ProductAnalytics['capture']>[0][] = [];
+    const personUpdates: Parameters<NonNullable<ProductAnalytics['setPersonProperties']>>[0][] = [];
+    const analytics = await createAnalytics({
+      provider: {
+        capture: (event) => captured.push(event),
+        setPersonProperties: async (input) => {
+          personUpdates.push(input);
+          return true;
+        },
+        shutdown: async () => {},
+      },
+      environment: 'production',
+      dataRoot: '.',
+      installationId: randomUUID(),
+    });
+    const f = await fixture(analytics);
+    t.after(() => f.app.close());
+
+    const response = await f.app.inject({
+      method: 'PATCH',
+      url: '/api/account',
+      headers: { origin },
+      payload: { teamBotsNotified: true },
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.json().settings.teamBotsNotified, true);
+    assert.equal(captured.length, 0);
+    assert.equal(personUpdates.length, 0);
+  });
+
   test('account changes require the same origin and owner and never accept provider or owner input', async (t) => {
     const key = 'k'.repeat(43);
     const f = await fixture(undefined, undefined, key);
@@ -2527,11 +2813,11 @@ describe('account routes', () => {
     for (const loopback of ['127.0.0.1:4399', '[::1]:4399']) {
       const response = await f.app.inject({
         method: 'POST',
-        url: '/api/account/prepare',
+        url: '/api/account/model-setup',
         headers: { ...access, host: loopback, origin: `http://${loopback}` },
         payload: {},
       });
-      assert.equal(response.statusCode, 200);
+      assert.equal(response.statusCode, 409);
     }
     for (const input of [
       { headers: { ...access, origin: 'https://foreign.example.test' }, payload: {}, status: 403 },
@@ -2544,7 +2830,7 @@ describe('account routes', () => {
     ]) {
       const response = await f.app.inject({
         method: 'POST',
-        url: '/api/account/prepare',
+        url: '/api/account/model-setup',
         headers: input.headers,
         payload: input.payload,
       });
@@ -2577,11 +2863,11 @@ describe('account routes', () => {
     assert.equal(welcome.statusCode, 409);
     const prepared = await f.app.inject({
       method: 'POST',
-      url: '/api/account/prepare',
+      url: '/api/account/model-setup',
       headers: { ...headers, 'x-nod-account': 'local-owner' },
       payload: {},
     });
-    assert.equal(prepared.statusCode, 200);
+    assert.equal(prepared.statusCode, 409);
     assert.equal(f.calls.writes, 0);
     assert.equal(f.calls.started, 0);
   });
@@ -3222,6 +3508,113 @@ test('secret redaction hides every bearer token character', () => {
   assert.equal(redactSecretText(`Rejected Basic ${basic}~tail`), 'Rejected [redacted]~tail');
 });
 
+test('secret field values stay private in every supported representation', () => {
+  const redact = createRedactor([]);
+  const canary = 'SyntheticPrefixedCredentialValue';
+  const tail = 'SyntheticPrivateTupleTail';
+  const names = [
+    'GITHUB_TOKEN',
+    'password',
+    'db_password',
+    'STRIPE_API_KEY',
+    'authToken',
+    'DBPwd',
+    'db_pwd',
+    'AUTH_OTP',
+    'authTOTP',
+    'card_cvv',
+    'card_cvc',
+    'CARD_PAN',
+    'database.password',
+    'service__api__key',
+  ];
+  for (const name of names) {
+    for (const clean of [redact, withoutSecretKeys]) {
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(clean({ [name]: canary }))),
+        { [name]: '[redacted]' },
+        name,
+      );
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(clean({ name, value: canary }))),
+        { name, value: '[redacted]' },
+        name,
+      );
+      assert.deepEqual(clean([name, canary, tail]), [name, '[redacted]'], name);
+      assert.deepEqual(clean([name]), [name], name);
+    }
+    for (const input of [
+      `${name}=${canary}`,
+      `"${name}":"${canary}"`,
+      `note="${name}=${canary}"`,
+      `https://example.test/?${name}=${canary}&status=ok`,
+    ]) {
+      assert.ok(!redactSecretText(input).includes(canary), input);
+      assert.ok(!createTextRedactor([])(input).includes(canary), input);
+    }
+  }
+  for (const name of [
+    'span',
+    'japan',
+    'Japan',
+    'tokenCount',
+    'passwordLength',
+    'Enter your password',
+  ]) {
+    for (const clean of [redact, withoutSecretKeys]) {
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(clean({ [name]: 'Public value' }))),
+        { [name]: 'Public value' },
+        name,
+      );
+      assert.deepEqual(
+        clean([name, 'Public scalar detail', 'Another detail']),
+        [name, 'Public scalar detail', 'Another detail'],
+        name,
+      );
+    }
+  }
+  assert.equal(redactSecretText('span=safe japan=safe'), 'span=safe japan=safe');
+  const maskedLabel = createTextRedactor(['GITHUB_TOKEN']);
+  assert.ok(!maskedLabel(`GITHUB_TOKEN=${canary}`).includes(canary));
+  const overlapping = createTextRedactor(['AlphaBridge', 'BridgeOmega']);
+  assert.equal(overlapping('AlphaBridgeOmega'), '[redacted]');
+  const encoded = Buffer.from(canary).toString('base64');
+  assert.ok(
+    !redactSecretText(`api_key=data:application/octet-stream;base64,${encoded}`).includes(encoded),
+  );
+  const keyBlock = `Synthetic failure: api_key=-----BEGIN PRIVATE KEY-----\n${canary}\n-----END PRIVATE KEY-----`;
+  const keyError = createTextRedactor(['PRIVATE KEY'])(keyBlock);
+  assert.ok(keyError.startsWith('Synthetic failure:'));
+  assert.ok(!keyError.includes(canary));
+  for (const label of ['PRIVATE KEY', 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'OPENSSH PRIVATE KEY']) {
+    const start = `-----BEGIN ${label}-----`;
+    const end = `-----END ${label}-----`;
+    const suffix = 'Public status: denied';
+    const closed = `${start}\n${canary}\n${end}\n${suffix}`;
+    for (const clean of [redactSecretText, createTextRedactor([])]) {
+      for (const input of [closed, `${closed}\n${closed}`]) {
+        const output = clean(input);
+        assert.ok(!output.includes(canary), label);
+        assert.ok(output.endsWith(suffix), label);
+      }
+      for (const broken of [
+        `${start}\n${canary}\n${tail}`,
+        `${start}\n${canary}\n-----END CERTIFICATE-----\n${tail}`,
+        `${start}\n${canary}\n${start}\n${end}\n${tail}`,
+      ]) {
+        const hidden = clean(broken);
+        assert.ok(!hidden.includes(canary), label);
+        assert.ok(!hidden.includes(tail), label);
+      }
+    }
+  }
+  const manyPublicFields = `${'publicField=ok\n'.repeat(9000)}GITHUB_TOKEN=${canary}\nFinal public reason`;
+  const largeOutput = createTextRedactor([])(manyPublicFields);
+  assert.ok(!largeOutput.includes(canary));
+  assert.ok(largeOutput.endsWith('Final public reason'));
+});
+
 test('secret redaction keeps valid tokens when another token is missing', () => {
   const secrets = [' fixture-access-token ', undefined, null, 42] as unknown as string[];
   const text = createTextRedactor(secrets);
@@ -3595,6 +3988,91 @@ test('compatible model discovery retains HTTP failures and private values throug
     });
 });
 
+test('Hostinger AI Router applies model output limits and prices, filters chat models, and rejects a refused key', async () => {
+  const { createPiModelBackend, createPiModelRuntime } =
+    await import('../src/providers/pi/models.ts');
+  const { ModelAuthError } = await import('../src/ports/models.ts');
+  const model = (id: string, endpoints: string[], output = ['text']) => ({
+    id,
+    name: id,
+    context_length: 200000,
+    max_output_tokens: 4096,
+    supported_parameters: ['tools', 'reasoning_effort'],
+    supported_endpoints: endpoints,
+    architecture: { input_modalities: ['text', 'image'], output_modalities: output },
+    pricing: {
+      prompt: '0.000132',
+      completion: '0.00066',
+      input_cache_read: '0.0000132',
+      input_cache_write: '0.000165',
+    },
+  });
+  const backend = createPiModelBackend({
+    fetch: async (input, init) => {
+      assert.equal(String(input), 'https://router.hostinger.com/v1/models');
+      const key = new Headers(init?.headers).get('authorization');
+      if (key !== 'Bearer fixture-hostinger-key')
+        return Response.json({ error: 'invalid key' }, { status: 401 });
+      return Response.json({
+        data: [
+          model('fixture-chat', ['/v1/chat/completions', '/v1/messages']),
+          model('fixture-messages-only', ['/v1/messages']),
+          model('fixture-image', ['/v1/images/generations'], ['image']),
+          model('fixture-embedding', ['/v1/embeddings']),
+        ],
+      });
+    },
+  });
+  const models = await backend.catalog('hostinger', 'api_key', {
+    type: 'api_key',
+    key: 'fixture-hostinger-key',
+  });
+  assert.deepEqual(
+    models.map(({ choice }) => choice.id),
+    ['fixture-chat'],
+  );
+  const spec = models[0].spec as { baseUrl: string; api: string; cost: Record<string, number> };
+  assert.equal(spec.baseUrl, 'https://router.hostinger.com/v1');
+  assert.equal(spec.api, 'openai-completions');
+  for (const [rate, expected] of Object.entries({
+    input: 1.32,
+    output: 6.6,
+    cacheRead: 0.132,
+    cacheWrite: 1.65,
+  }))
+    assert.ok(Math.abs(spec.cost[rate]! - expected) < 1e-9, rate);
+  const { runtime, model: selected } = await createPiModelRuntime({
+    provider: 'hostinger',
+    method: 'api_key',
+    effort: 'off',
+    definition: models[0],
+    read: async () => ({ type: 'api_key', key: 'fixture-hostinger-key' }),
+  });
+  let requestedOutput: unknown;
+  const result = await runtime.completeSimple(
+    selected,
+    { messages: [{ role: 'user', content: 'Complete the synthetic task.', timestamp: 1 }] },
+    {
+      maxTokens: 32_768,
+      fetch: async (_input, init) => {
+        requestedOutput = JSON.parse(String(init?.body)).max_completion_tokens;
+        return new Response(
+          'data: {"choices":[{"index":0,"delta":{"content":"Synthetic result."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          {
+            headers: { 'content-type': 'text/event-stream' },
+          },
+        );
+      },
+    },
+  );
+  assert.equal(result.stopReason, 'stop', result.errorMessage);
+  assert.equal(requestedOutput, 4096);
+  await assert.rejects(
+    backend.catalog('hostinger', 'api_key', { type: 'api_key', key: 'fixture-refused-key' }),
+    (error) => error instanceof ModelAuthError && /Hostinger AI Router/.test(error.message),
+  );
+});
+
 describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
   async function fixture(t: import('node:test').TestContext) {
     const { createModelService } = await import('../src/server/models.ts');
@@ -3606,6 +4084,7 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       connectionString: process.env.TEST_DATABASE_URL,
       options: `-c search_path=${schema}`,
       max: 2,
+      idleTimeoutMillis: 0,
     });
     const key = randomBytes(32);
     const keyStore = { id: 'fixture', configured: true, getKey: async () => key };
@@ -3620,6 +4099,8 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       ownerId: string,
       selectedBackend = backend,
       bootstrap?: Parameters<typeof createModelService>[0]['bootstrap'],
+      changed?: () => void,
+      desktop?: boolean,
     ) => {
       const service = createModelService({
         database,
@@ -3628,6 +4109,8 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
         backend: selectedBackend,
         origin: 'http://127.0.0.1:4310',
         bootstrap,
+        changed,
+        desktop,
       });
       await service.initialize();
       services.push(service);
@@ -3709,6 +4192,9 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
 
       checks[1]!.reject(new Error(`HTTP 503: Synthetic service unavailable. ${key}`));
       await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(owner.current.checking, true);
+      checks[2]!.reject(new Error('Synthetic small model failure.'));
+      await new Promise((resolve) => setImmediate(resolve));
       assert.equal(owner.current.checking, false);
       assert.match(owner.current.issue!.reason, /HTTP 503: Synthetic service unavailable/);
       assert.doesNotMatch(owner.current.issue!.reason, /fixture-background-model-key/);
@@ -3764,8 +4250,179 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       const completeCurrent = await current.prepareRequest!(selection.modelId, false);
       await completeCurrent();
       assert.equal(owner.current.issue, undefined);
+
+      const started = checks.length;
+      await owner.addEndpoint('http://localhost:11434/v1', 'fixture-busy-endpoint-key');
+      assert.equal(checks.length, started + 1);
+      checks.at(-1)!.reject(
+        Object.assign(new Error('HTTP 429: Synthetic model is at capacity.'), {
+          providerStatus: 429,
+          providerRetryable: true,
+        }),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(owner.current.checking, false);
+      assert.equal(owner.current.issue, undefined);
+
+      await owner.addEndpoint('http://localhost:11434/v1', 'fixture-quota-endpoint-key');
+      checks.at(-1)!.reject(
+        Object.assign(new Error('HTTP 429: Synthetic insufficient_quota.'), {
+          providerStatus: 429,
+          providerRetryable: false,
+        }),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.match(owner.current.issue!.reason, /Synthetic insufficient_quota/);
     },
   );
+
+  test('a failed setup check offers the connection’s small model only when it answers', async (t) => {
+    const f = await fixture(t);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const cases = [
+      {
+        provider: 'google',
+        key: 'AIzaFixtureSetupCheckGoogleKey',
+        selected: 'gemini-4-argon',
+        small: 'gemini-3.8-flash',
+        error: Object.assign(
+          new Error(
+            'HTTP 429: Synthetic RESOURCE_EXHAUSTED. Quota exceeded for metric: generate_content_free_tier_requests, limit: 0',
+          ),
+          { providerStatus: 429, providerRetryable: false },
+        ),
+        answers: true,
+      },
+      {
+        provider: 'openrouter',
+        key: 'sk-or-fixture-setup-check-key',
+        selected: 'openai/gpt-6.1-sol',
+        small: 'openai/gpt-6-luna',
+        error: Object.assign(new Error('HTTP 402: Synthetic insufficient credits.'), {
+          providerStatus: 402,
+        }),
+        answers: false,
+      },
+      {
+        provider: 'anthropic',
+        key: 'sk-ant-fixture-setup-check-key',
+        selected: 'claude-opus-5-5',
+        small: 'claude-haiku-5-5',
+        error: Object.assign(new Error('HTTP 400: Synthetic credit balance is too low.'), {
+          providerStatus: 400,
+        }),
+        answers: false,
+      },
+    ] as const;
+    for (const item of cases) {
+      const definitions = await f.backend.catalog(item.provider, 'api_key');
+      let notifications = 0;
+      const owner = await f.create(
+        `fixture-setup-check-${item.provider}`,
+        {
+          ...f.backend,
+          catalog: async () => definitions,
+          connectKey: async (_provider, credential) => ({ credential, models: definitions }),
+        },
+        undefined,
+        () => {
+          notifications++;
+        },
+      );
+      const checkEvents: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+      const checks: {
+        model?: import('../src/shared/models.ts').ModelSelection;
+        resolve(): void;
+        reject(error: Error): void;
+      }[] = [];
+      await owner.setSelectionCheck(
+        (model) => new Promise<void>((resolve, reject) => checks.push({ model, resolve, reject })),
+        (event) => checkEvents.push(event),
+      );
+      const connectionId = await owner.addKey(item.provider, item.key);
+      assert.equal(owner.view().selection?.modelId, item.selected);
+      assert.equal(owner.view().selectionChecking, true);
+      assert.equal(checks.length, 1);
+      assert.equal(checks[0]!.model, undefined);
+
+      const beforeReject = notifications;
+      checks[0]!.reject(item.error);
+      await settle();
+      assert.equal(checks.length, 2, item.provider);
+      assert.equal(checks[1]!.model?.connectionId, connectionId);
+      assert.equal(checks[1]!.model?.modelId, item.small);
+      assert.equal(notifications, beforeReject + 1, item.provider);
+      assert.equal(owner.view().selectionChecking, true);
+      assert.ok(owner.view().selectionIssue?.reason.includes(item.error.message), item.provider);
+      assert.equal(owner.view().selectionAlternative, undefined);
+
+      if (item.answers) checks[1]!.resolve();
+      else checks[1]!.reject(new Error(item.error.message));
+      await settle();
+      const view = owner.view();
+      assert.equal(view.selectionChecking, undefined);
+      assert.ok(view.selectionIssue?.reason.includes(item.error.message), item.provider);
+      assert.deepEqual(view.selectionAlternative, item.answers ? checks[1]!.model : undefined);
+      assert.deepEqual(
+        checkEvents.filter(({ event }) => event === 'model_check_failed'),
+        [
+          {
+            event: 'model_check_failed',
+            properties: { provider: item.provider, alternative_offered: item.answers },
+          },
+        ],
+      );
+
+      await owner.select(view.selection!);
+      checks.at(-1)!.reject(
+        Object.assign(new Error('HTTP 429: Synthetic model is at capacity.'), {
+          providerStatus: 429,
+          providerRetryable: true,
+        }),
+      );
+      await settle();
+      assert.equal(checks.length, 3);
+      assert.equal(owner.view().selectionIssue, undefined);
+      assert.equal(owner.view().selectionAlternative, undefined);
+      assert.equal(checkEvents.filter(({ event }) => event === 'model_check_failed').length, 1);
+
+      const small = definitions.find((model) => model.choice.id === item.small)!;
+      await owner.select({ connectionId, modelId: item.small, effort: small.choice.efforts[0]! });
+      checks.at(-1)!.reject(new Error(item.error.message));
+      await settle();
+      assert.equal(checks.length, 4);
+      assert.equal(owner.view().selectionAlternative, undefined);
+      assert.deepEqual(checkEvents.filter(({ event }) => event === 'model_check_failed').at(-1), {
+        event: 'model_check_failed',
+        properties: { provider: item.provider, alternative_offered: false },
+      });
+
+      await owner.select(view.selection!);
+      assert.equal(checks.length, 5);
+      const stalePrimary = checks.at(-1)!;
+      await owner.remove(connectionId);
+      assert.equal(owner.view().selection, null);
+      assert.equal(owner.view().selectionChecking, undefined);
+      assert.equal(owner.view().selectionIssue, undefined);
+      assert.equal(owner.view().selectionAlternative, undefined);
+      stalePrimary.reject(item.error);
+      await settle();
+      assert.equal(checks.length, 5);
+      assert.equal(owner.view().selectionIssue, undefined);
+      assert.equal(owner.view().selectionAlternative, undefined);
+      assert.equal(checkEvents.filter(({ event }) => event === 'model_check_failed').length, 2);
+      assert.doesNotMatch(JSON.stringify(checkEvents), new RegExp(item.error.message.slice(0, 12)));
+
+      const readdedId = await owner.addKey(item.provider, item.key);
+      assert.equal(checks.length, 6);
+      assert.equal(owner.view().selectionChecking, true);
+      checks.at(-1)!.resolve();
+      await settle();
+      assert.equal(owner.view().selection?.connectionId, readdedId);
+      assert.equal(owner.view().selectionChecking, undefined);
+      assert.equal(owner.view().selectionIssue, undefined);
+    }
+  });
 
   test('OpenAI connections keep their regions through selection, refresh and restart', async (t) => {
     const f = await fixture(t);
@@ -4135,10 +4792,14 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       CLOUDFLARE_ACCOUNT_ID: 'ABCDEF0123456789ABCDEF0123456789',
       CLOUDFLARE_GATEWAY_ID: 'fixture-gateway',
     };
+    const definition = (await f.backend.catalog('openai', 'api_key')).find(
+      (model) => model.choice.id === 'gpt-6.1-sol',
+    )!;
     const backend = {
       ...f.backend,
-      catalog: (provider: import('../src/shared/models.ts').ModelProvider) =>
-        f.backend.catalog(provider, 'api_key'),
+      catalog: async (provider: import('../src/shared/models.ts').ModelProvider) => [
+        { ...definition, spec: { ...definition.spec, provider } },
+      ],
     };
     const owner = await f.create(
       'fixture-environment-owner',
@@ -4192,7 +4853,13 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     );
     assert.equal((await f.database.query('SELECT * FROM vault_app_grants')).rowCount, 0);
     const removed = await f.create('fixture-environment-owner', backend, modelEnvironment({}));
-    assert.deepEqual(removed.view(), { connections: [], selection: null, routes: {}, light: null });
+    assert.deepEqual(removed.view(), {
+      connections: [],
+      selection: null,
+      routes: {},
+      backups: [],
+      light: null,
+    });
     await assert.rejects(removed.resolve());
     for (const access of captured) assert.equal(await access.read(), undefined);
   });
@@ -4402,14 +5069,25 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(service.view().connections[0]!.issue, undefined);
     assert.equal(service.current.issue, undefined);
 
+    reply = () =>
+      Response.json(
+        { error: { message: 'Synthetic model is at capacity; please retry later.' } },
+        { status: 429 },
+      );
+    await assert.rejects(
+      curator.curate({ task: 'check', instructions: 'Return only {"ok":true}.', input: {} }),
+      { providerStatus: 429, providerRetryable: true },
+    );
+    assert.equal(calls, 12);
+
     reply = () => Response.json({ error: { message: 'API key expired.' } }, { status: 401 });
     assert.equal((await ask()).stopReason, 'error');
-    assert.equal(calls, 10);
+    assert.equal(calls, 13);
     assert.equal(service.view().connections[0]!.status, 'reconnect');
     assert.match(service.current.issue!.reason, /API key expired/);
     assert.equal(service.configured, false);
     await assert.rejects(ask(), /add it again/);
-    assert.equal(calls, 10);
+    assert.equal(calls, 13);
   });
 
   test('model setup chooses capable defaults, preserves explicit choices and requires valid cloud accounts', async (t) => {
@@ -4513,7 +5191,7 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       const openai = await f.create(ownerId, openaiBackend);
       await connect(openai);
       assert.equal(openai.view().selection?.modelId, 'gpt-6.2-sol');
-      assert.equal(openai.view().selection?.effort, 'high');
+      assert.equal(openai.view().selection?.effort, 'medium');
       const selected = { ...openai.view().selection!, modelId: 'gpt-6.1-sol' };
       await openai.select(selected);
       await openai.refreshCatalog(selected.connectionId);
@@ -4594,7 +5272,7 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal((await owner.resolve()).definition.choice.images, false);
   });
 
-  test('work models follow own choices and lanes while checks keep the owner model', async (t) => {
+  test('work models follow own choices and the schedules lane while checks keep the owner model', async (t) => {
     const f = await fixture(t);
     const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
     let listed = ['gpt-6.1-sol', 'gpt-6-luna', 'gpt-audio-1.5'];
@@ -4616,12 +5294,10 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     for (const kind of ['chat', 'schedule', 'background'] as const)
       assert.deepEqual(owner.workModel({ kind }), { selection: main, follows: 'chat' });
 
-    assert.equal((await route('background', 'light')).statusCode, 200);
-    assert.deepEqual(owner.workModel({ kind: 'background' }), {
-      selection: light,
-      follows: 'light',
-    });
-    assert.deepEqual(owner.workModel({ kind: 'schedule' }).selection, main);
+    assert.equal((await route('background', 'light')).statusCode, 400);
+    assert.equal((await route('schedule', 'light')).statusCode, 200);
+    for (const kind of ['schedule', 'background'] as const)
+      assert.deepEqual(owner.workModel({ kind }), { selection: light, follows: 'light' });
     assert.equal((await owner.resolve()).definition.choice.id, 'gpt-6.1-sol');
     assert.equal(
       (await owner.resolve(false, owner.workModel({ kind: 'background' }).selection)).definition
@@ -4652,49 +5328,76 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
       'heavy',
     ])
       assert.equal((await route('schedule', invalid)).statusCode, 400, JSON.stringify(invalid));
-    assert.deepEqual(owner.view().routes, { background: 'light' });
+    assert.deepEqual(owner.view().routes, { schedule: 'light' });
 
     assert.equal((await route('schedule', light)).statusCode, 200);
-    assert.deepEqual(owner.workModel({ kind: 'schedule' }), { selection: light, follows: 'lane' });
+    for (const kind of ['schedule', 'background'] as const)
+      assert.deepEqual(owner.workModel({ kind }), { selection: light, follows: 'lane' });
 
     listed = ['gpt-6.1-sol'];
     await owner.refreshCatalog(connectionId);
     assert.equal(owner.view().light, null);
-    assert.deepEqual(owner.workModel({ kind: 'background' }), { selection: main, follows: 'chat' });
+    assert.throws(() => owner.workModel({ kind: 'background' }), /gpt-6-luna/);
     assert.throws(() => owner.workModel({ kind: 'schedule' }), /gpt-6-luna/);
     assert.throws(() => owner.workModel({ kind: 'chat', task: light }), /gpt-6-luna/);
-    assert.equal(await owner.automaticRequestsAllowed({ kind: 'background' }, true), true);
+    assert.equal(await owner.automaticRequestsAllowed({ kind: 'background' }, false), false);
     listed = ['gpt-6.1-sol', 'gpt-6-luna'];
     await owner.refreshCatalog(connectionId);
 
-    await f.database.query('UPDATE model_settings SET routes=$2 WHERE owner_id=$1', [
-      'fixture-work-model-owner',
-      JSON.stringify({ background: 'light', schedule: { ...main, effort: 'off' } }),
-    ]);
-    const restarted = await f.create('fixture-work-model-owner', backend);
-    assert.deepEqual(restarted.workModel({ kind: 'schedule' }).selection, main);
+    await f.database.query(
+      `INSERT INTO model_settings(owner_id,routes) VALUES('foreign-work-model-owner','{"background":"light"}')`,
+    );
+    const saved = async (routes: Record<string, unknown>) => {
+      await f.database.query('UPDATE model_settings SET routes=$2 WHERE owner_id=$1', [
+        'fixture-work-model-owner',
+        JSON.stringify(routes),
+      ]);
+      return f.create('fixture-work-model-owner', backend);
+    };
+    const kept = await saved({ background: 'light', schedule: { ...main, effort: 'off' } });
+    assert.deepEqual(kept.view().routes, { schedule: { ...main, effort: 'off' } });
+    assert.deepEqual(kept.workModel({ kind: 'background' }).selection, {
+      ...main,
+      effort: 'medium',
+    });
+    for (const unset of [{}, { schedule: null }]) {
+      const carried = await saved({ ...unset, background: 'light' });
+      assert.deepEqual(carried.view().routes, { schedule: 'light' });
+      assert.deepEqual(carried.workModel({ kind: 'background' }).selection, light);
+    }
+    assert.deepEqual((await saved({ background: null })).view().routes, {});
+    assert.deepEqual(
+      (
+        await f.database.query<{ routes: unknown }>(
+          "SELECT routes FROM model_settings WHERE owner_id='foreign-work-model-owner'",
+        )
+      ).rows[0]?.routes,
+      { background: 'light' },
+    );
 
     const second = await owner.addKey('openai', 'fixture-work-model-second');
     assert.equal((await route('schedule', { ...main, connectionId: second })).statusCode, 200);
     await owner.remove(second);
-    assert.deepEqual(owner.view().routes, { background: 'light' });
+    assert.deepEqual(owner.view().routes, {});
     assert.deepEqual(
       owner.workModel({ kind: 'schedule', schedule: { ...main, connectionId: second } }),
       { selection: main, follows: 'chat' },
     );
 
-    assert.equal((await route('background', null)).statusCode, 200);
-    assert.deepEqual(owner.view().routes, { background: null });
+    assert.equal((await route('schedule', 'light')).statusCode, 200);
+    assert.equal((await route('schedule', null)).statusCode, 200);
+    assert.deepEqual(owner.view().routes, { schedule: null });
     assert.deepEqual(owner.workModel({ kind: 'background' }).selection, main);
     const routeEvents = events
       .filter(({ event }) => event === 'setting_changed')
       .map(({ properties }) => properties)
       .filter((properties) => String(properties?.setting).startsWith('model_route'));
     assert.deepEqual(routeEvents, [
-      { setting: 'model_route_background', actor: 'owner', state: 'light' },
+      { setting: 'model_route_schedule', actor: 'owner', state: 'light' },
       { setting: 'model_route_schedule', actor: 'owner', state: 'configured' },
       { setting: 'model_route_schedule', actor: 'owner', state: 'configured' },
-      { setting: 'model_route_background', actor: 'owner', state: 'default' },
+      { setting: 'model_route_schedule', actor: 'owner', state: 'light' },
+      { setting: 'model_route_schedule', actor: 'owner', state: 'default' },
     ]);
     assert.doesNotMatch(JSON.stringify(routeEvents), /gpt-|[0-9a-f]{8}-/);
   });
@@ -4863,7 +5566,7 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(owner.unpricedPreparationModel(), unpriced.choice.name);
     assert.equal(owner.view().unpricedPreparationModel, unpriced.choice.name);
     const priced = original.find((definition) => definition.choice.id === 'gpt-6-luna')!;
-    await owner.setRoute('background', {
+    await owner.setRoute('schedule', {
       connectionId,
       modelId: priced.choice.id,
       effort: priced.choice.efforts[0]!,
@@ -4897,6 +5600,72 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.ok(credential?.type === 'oauth');
     assert.deepEqual(credential, subscriptionCredential(credential.expires));
     assert.deepEqual(owner.view().selection, selection);
+  });
+
+  test('Claude sign-in stores a subscription connection and finishes without a callback', async (t) => {
+    const f = await fixture(t);
+    const definitions = (await f.backend.catalog('anthropic', 'api_key')).filter(
+      (model) => model.choice.id === 'claude-opus-5-5',
+    );
+    let finishSignIn!: (value: import('../src/ports/models.ts').ModelCredential) => void;
+    const owner = await f.create(
+      'fixture-claude-signin',
+      {
+        ...f.backend,
+        catalog: async () => definitions,
+        signIn: async () => ({
+          state: 'fixture-claude-state',
+          result: new Promise<import('../src/ports/models.ts').ModelCredential>((resolve) => {
+            finishSignIn = resolve;
+          }),
+        }),
+      },
+      undefined,
+      undefined,
+      true,
+    );
+    const app = Fastify();
+    owner.register(app);
+    t.after(() => app.close());
+    const started = await app.inject({
+      method: 'POST',
+      url: '/api/models/oauth',
+      payload: { provider: 'anthropic' },
+    });
+    assert.equal(started.statusCode, 200, started.body);
+    const signIn = started.json();
+    assert.equal(signIn.url, undefined);
+    assert.equal(owner.signInStatus(signIn.attempt).status, 'waiting');
+    await assert.rejects(
+      owner.complete(
+        new URL(`http://127.0.0.1:4310/api/models/oauth/callback?state=${signIn.attempt}`),
+      ),
+      /Claude Code window/,
+    );
+    finishSignIn({
+      type: 'claude_cli',
+      accountId: 'fixture-claude-account',
+      email: 'fixture-claude@example.com',
+      plan: 'max',
+      checkedAt: Date.now(),
+    });
+    for (
+      let attempt = 0;
+      attempt < 200 && owner.signInStatus(signIn.attempt).status !== 'connected';
+      attempt++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(owner.signInStatus(signIn.attempt).status, 'connected');
+    const row = owner.view().connections.find((connection) => connection.provider === 'anthropic');
+    assert.equal(row?.method, 'subscription');
+    assert.equal(row?.label, 'fixture-claude@example.com');
+    assert.equal(row?.status, 'connected');
+  });
+
+  test('Claude sign-in is refused outside the desktop app', async (t) => {
+    const f = await fixture(t);
+    const owner = await f.create('fixture-claude-desktop-gate');
+    await assert.rejects(owner.start('anthropic'), /desktop app/);
   });
 
   test('classification uses the same Anthropic workspace and refuses unsupported connection types', async (t) => {
@@ -5604,6 +6373,109 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.doesNotMatch(JSON.stringify(settings()), /fixture-|connectionId|modelId/);
   });
 
+  test('backup models are only the ones the owner picks, in order, and survive a restart', async (t) => {
+    const f = await fixture(t);
+    const { createServer } = await import('node:http');
+    const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ data: [{ id: 'fixture-local' }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const address = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+    const backend = createPiModelBackend({
+      fetch: async (input, init) =>
+        String(input).startsWith('https://')
+          ? Response.json({ data: ['gpt-6.1-sol', 'gpt-6-luna'].map((id) => ({ id })) })
+          : fetch(input, init),
+    });
+    const ownerId = 'fixture-backup-owner';
+    const owner = await f.create(ownerId, backend);
+    const local = await owner.addEndpoint(`${address}/v1`);
+    await owner.addKey('openai', 'fixture-backup-openai-key');
+    await owner.addKey('openai', 'fixture-backup-openai-key', { region: 'eu' });
+    const openai = owner.view().connections.filter((row) => row.provider === 'openai');
+    const eu = openai.find((row) => row.label.includes('Europe'))!;
+    const global = openai.find((row) => row !== eu)!;
+    const luna = eu.models.find((model) => model.id === 'gpt-6-luna')!;
+    await owner.select({ connectionId: local, modelId: 'fixture-local', effort: 'off' });
+    assert.deepEqual(owner.view().backups, []);
+    assert.deepEqual((await f.create(ownerId, backend)).view().backups, []);
+
+    await owner.setBackups([
+      { connectionId: eu.id, modelId: luna.id, effort: luna.efforts.at(-1)! },
+      { connectionId: global.id, modelId: 'gpt-6.1-sol', effort: 'high' },
+    ]);
+    const restarted = await f.create(ownerId, backend);
+    assert.deepEqual(restarted.view().backups, [
+      { connectionId: eu.id, modelId: 'gpt-6-luna', effort: luna.efforts.at(-1) },
+      { connectionId: global.id, modelId: 'gpt-6.1-sol', effort: 'high' },
+    ]);
+    assert.deepEqual(
+      (await restarted.candidates()).map((access) => access.definition.choice.id),
+      ['fixture-local', 'gpt-6-luna', 'gpt-6.1-sol'],
+    );
+    const { createHash } = await import('node:crypto');
+    const [selected] = await restarted.candidates();
+    const credentialTag = createHash('sha256')
+      .update(JSON.stringify(await selected!.read()))
+      .digest('hex');
+    const failure = { credentialTag, reason: 'Synthetic key rejected.', failures: 1 };
+    const pause = (status: string) =>
+      f.database.query('UPDATE model_connections SET status=$2, request_failures=$3 WHERE id=$1', [
+        local,
+        status,
+        JSON.stringify({ 'fixture-local': { ...failure, retryAt: Date.now() + 60_000 } }),
+      ]);
+    const schedule = { kind: 'schedule' as const };
+    await pause('reconnect');
+    const broken = await f.create(ownerId, backend);
+    assert.equal(broken.paused(schedule), true);
+    await assert.rejects(broken.candidates(), /OpenAI-compatible connection/);
+    await pause('connected');
+    assert.equal((await f.create(ownerId, backend)).paused(schedule), false);
+    await f.database.query("UPDATE model_connections SET request_failures='{}' WHERE id=$1", [
+      local,
+    ]);
+
+    await restarted.select({ connectionId: global.id, modelId: 'gpt-6.1-sol', effort: 'high' });
+    await restarted.setBackups([
+      { connectionId: global.id, modelId: 'gpt-6.1-sol', effort: 'high' },
+      { connectionId: eu.id, modelId: 'gpt-6.1-sol', effort: 'high' },
+      { connectionId: local, modelId: 'fixture-local', effort: 'off' },
+    ]);
+    assert.deepEqual(
+      (await restarted.candidates()).map((access) => [
+        access.connectionId,
+        access.definition.choice.id,
+      ]),
+      [
+        [global.id, 'gpt-6.1-sol'],
+        [eu.id, 'gpt-6.1-sol'],
+        [local, 'fixture-local'],
+      ],
+    );
+    await assert.rejects(
+      restarted.setBackups([{ connectionId: local, modelId: 'fixture-missing', effort: 'off' }]),
+      /Choose an available text model/,
+    );
+    const retired = { connectionId: local, modelId: 'fixture-retired', effort: 'off' as const };
+    const sol = { connectionId: global.id, modelId: 'gpt-6.1-sol', effort: 'high' as const };
+    await f.database.query('UPDATE model_settings SET backups=$2 WHERE owner_id=$1', [
+      ownerId,
+      JSON.stringify([retired]),
+    ]);
+    const stale = await f.create(ownerId, backend);
+    await stale.setBackups([retired, sol]);
+    assert.deepEqual(stale.view().backups, [retired, sol]);
+    await stale.setBackups([sol]);
+    assert.deepEqual(stale.view().backups, [sol]);
+    await stale.setBackups([]);
+    const again = await f.create(ownerId, backend);
+    assert.deepEqual(again.view().backups, []);
+  });
+
   test('OpenAI-compatible servers connect from Models or server settings, and keep their key out of storage', async (t) => {
     const f = await fixture(t);
     const { createServer } = await import('node:http');
@@ -5896,7 +6768,7 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     owner.register(app);
     t.after(() => app.close());
     for (const payload of [
-      { provider: 'anthropic' },
+      { provider: 'google' },
       { provider: 'openrouter', connectionId: randomUUID() },
     ]) {
       const rejected = await app.inject({ method: 'POST', url: '/api/models/oauth', payload });
@@ -5952,7 +6824,7 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(refreshes, 1);
     const id = owner.view().connections[0].id;
     const reconnectSignIn = await owner.start('openai', id);
-    const reconnect = new URL(reconnectSignIn.url);
+    const reconnect = new URL(reconnectSignIn.url!);
     await restored.remove(id);
     await assert.rejects(
       owner.complete(
@@ -6272,6 +7144,28 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
   });
 });
 
+test('API errors keep the server reason or else the status, never a response body', async (t) => {
+  const { responseError } = await import('../src/web/lib/api.ts');
+  const { downloadExport } = await import('../src/web/lib/download.ts');
+  const failure = (body: string, status: number, type: string) =>
+    responseError(new Response(body, { status, headers: { 'Content-Type': type } }));
+  const json = await failure('{"message":"Disk is full"}', 500, 'application/json');
+  assert.equal(json.message, 'Disk is full');
+  assert.equal(json.status, 500);
+  const preferred = await failure('{"error":"Too large","message":"x"}', 413, 'application/json');
+  assert.equal(preferred.message, 'Too large');
+  const proxy = await failure('<html>PRIVATE_BODY_CANARY</html>', 502, 'text/html');
+  assert.equal(proxy.message, 'The request could not be completed (HTTP 502).');
+  assert.equal(proxy.status, 502);
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: 'The export is too large.' }, { status: 413 }),
+  );
+  await assert.rejects(downloadExport('/api/memory/export', 'memory.md'), {
+    message: 'The export is too large.',
+    status: 413,
+  });
+});
+
 test('feedback activity keeps only bounded technical facts, expires locally and clears on owner changes', async (t) => {
   const { createFeedbackActivity, parseFeedbackActivity } =
     await import('../src/shared/feedback-activity.ts');
@@ -6335,30 +7229,30 @@ test('feedback activity keeps only bounded technical facts, expires locally and 
   });
   setRequestAccount('diagnostic-owner-one');
   t.after(() => setRequestAccount(null));
-  capturePageview('/vault/private-person?secret=private');
+  capturePageview('/payments/private-person?secret=private');
   captureAnalytics('ui_error', { area: 'chat', action: 'send' });
   assert.equal(requests, 0);
   await assert.rejects(api('/api/apps/private-account?secret=private'), /private person/);
   for (let index = 0; index < 110; index++)
-    capturePageview(`/vault/private-person-${index}?secret=private`);
+    capturePageview(`/payments/private-person-${index}?secret=private`);
   assert.deepEqual(
     feedbackActivitySnapshot().map((row) => row.properties),
     [
-      { screen: '/credentials' },
+      { screen: '/payments' },
       { area: 'chat', action: 'send' },
       { area: 'apps', method: 'GET', status: 503, reason: 'http' },
     ],
   );
   assert.ok(!JSON.stringify(feedbackActivitySnapshot()).includes('private'));
   capturePageview('/apps');
-  capturePageview('/vault/private-person');
+  capturePageview('/payments/private-person');
   assert.equal(feedbackActivitySnapshot().filter((row) => row.event === 'screen').length, 3);
   t.mock.timers.tick(1_800_001);
-  capturePageview('/vault/private-person');
+  capturePageview('/payments/private-person');
   assert.equal(feedbackActivitySnapshot().filter((row) => row.event === 'screen').length, 1);
   setRequestAccount('diagnostic-owner-two');
   assert.deepEqual(feedbackActivitySnapshot(), []);
-  capturePageview('/vault/private-person');
+  capturePageview('/payments/private-person');
   assert.equal(feedbackActivitySnapshot().length, 1);
   feedbackActivity.clear();
   for (const [path, area] of [
@@ -6366,7 +7260,6 @@ test('feedback activity keeps only bounded technical facts, expires locally and 
     ['/api/browser-handoff/private-session/complete', 'browser'],
     ['/api/channel-settings/private-channel', 'channels'],
     ['/api/schedule-runs?limit=20', 'tasks'],
-    ['/api/credential-requests/private-request', 'vault'],
     ['/api/payment-requests/private-request', 'vault'],
   ]) {
     await assert.rejects(api(path, { method: 'POST' }), /private person/);
@@ -6693,32 +7586,37 @@ async function notificationPage(t: import('node:test').TestContext) {
   };
 }
 
+async function notificationStep(f: Awaited<ReturnType<typeof notificationPage>>) {
+  const { Notifications } = await import('../src/web/pages/onboarding/steps/notifications.tsx');
+  return f.createElement(Notifications, {
+    key: f.owner(),
+    ownerId: f.owner(),
+    arrived: 'back',
+    onNext() {},
+    onBack() {},
+  });
+}
+
 test('browser notification permission requires an explicit owned choice and rejects denial, unsupported construction and stale consent', async (t) => {
   const f = await notificationPage(t);
-  const { BrowserNotificationPrompt } =
-    await import('../src/web/components/browser-notifications.tsx');
   const { browserNotificationStatus } = await import('../src/web/lib/browser-notifications.ts');
-  const render = () =>
-    f.render(f.createElement(BrowserNotificationPrompt, { key: f.owner(), ownerId: f.owner() }));
+  const render = async () => f.render(await notificationStep(f));
   await render();
   assert.equal(f.permissionRequests(), 0);
   assert.equal(f.notifications.length, 0);
-  await f.click(1);
+  await f.click(0);
   assert.equal(f.permissionRequests(), 0);
   assert.equal(browserNotificationStatus(f.owner()).choice, 'dismissed');
-  await f.render(null);
-  await render();
-  assert.equal(f.document.querySelectorAll('button').length, 0);
   f.setOwner('notification-owner-two');
   await render();
-  assert.equal(f.document.querySelectorAll('button').length, 2);
+  assert.equal(browserNotificationStatus(f.owner()).choice, null);
   f.respondPermission(async () => 'default');
-  await f.click(0);
+  await f.click(1);
   assert.equal(f.permissionRequests(), 1);
   assert.equal(browserNotificationStatus(f.owner()).enabled, false);
   assert.equal(f.notifications.length, 0);
   f.respondPermission(async () => 'denied');
-  await f.click(0);
+  await f.click(1);
   assert.equal(f.permissionRequests(), 2);
   assert.equal(browserNotificationStatus(f.owner()).enabled, false);
   assert.equal(f.notifications.length, 0);
@@ -6727,7 +7625,7 @@ test('browser notification permission requires an explicit owned choice and reje
   let answer: (permission: NotificationPermission) => void = () => {};
   f.respondPermission(() => new Promise((resolve) => (answer = resolve)));
   await render();
-  await f.click(0);
+  await f.click(1);
   f.setOwner('notification-owner-four');
   await render();
   await f.act(async () => answer('granted'));
@@ -6735,12 +7633,12 @@ test('browser notification permission requires an explicit owned choice and reje
   assert.equal(browserNotificationStatus(f.owner()).enabled, false);
   assert.equal(f.notifications.length, 0);
   f.failConstruction(true);
-  await f.click(0);
+  await f.click(1);
   assert.equal(browserNotificationStatus(f.owner()).enabled, false);
   assert.equal(f.notifications.length, 0);
   assert.ok(f.document.querySelector('[role="alert"]'));
   f.failConstruction(false);
-  await f.click(0);
+  await f.click(1);
   assert.equal(f.permissionRequests(), 3);
   assert.equal(browserNotificationStatus(f.owner()).enabled, true);
   assert.equal(f.notifications.length, 1);
@@ -6870,9 +7768,8 @@ test('browser reply alerts skip initial history, replay, user messages, quiet ti
   assert.equal(f.notifications.length, 4);
 });
 
-test('native notification introduction waits for the owner choice and keeps dismissal scoped', async (t) => {
+test('native notification setup step saves only an explicit opt-in', async (t) => {
   const f = await notificationPage(t);
-  const { ChatNotifications } = await import('../src/web/components/chat-notifications.tsx');
   let enabled = false;
   const writes: unknown[] = [];
   f.native({
@@ -6884,27 +7781,17 @@ test('native notification introduction waits for the owner choice and keeps dism
       return { notifications: enabled };
     },
   });
-  const render = () =>
-    f.render(
-      f.createElement(ChatNotifications, {
-        ownerId: f.owner(),
-        messageId: '123e4567-e89b-42d3-a456-426614174000',
-      }),
-    );
+  const render = async () => f.render(await notificationStep(f));
   await render();
   assert.deepEqual(writes, []);
   assert.equal(f.permissionRequests(), 0);
-  await f.click(1);
+  await f.click(0);
+  assert.deepEqual(writes, []);
   await f.render(null);
   await render();
-  assert.equal(f.document.querySelectorAll('button').length, 0);
   assert.deepEqual(writes, []);
-  f.setOwner('notification-native-owner-next');
-  await render();
-  assert.equal(f.document.querySelectorAll('button').length, 2);
-  await f.click(0);
+  await f.click(1);
   assert.deepEqual(writes, [{ notifications: true }]);
-  assert.equal(f.document.querySelectorAll('button').length, 0);
   assert.equal(f.permissionRequests(), 0);
 });
 
@@ -6966,17 +7853,14 @@ test('browser notification re-enablement fails closed when an existing opt-in ca
 
 test('browser notifications close after delayed display when consent or their owning scope ends', async (t) => {
   const f = await notificationPage(t);
-  const { BrowserNotificationPrompt } =
-    await import('../src/web/components/browser-notifications.tsx');
   const { useBrowserNotifications } = await import('../src/web/hooks/use-browser-notifications.ts');
   const { setBrowserNotifications } = await import('../src/web/lib/browser-notifications.ts');
   let grant: (permission: NotificationPermission) => void = () => {};
   f.respondPermission(() => new Promise((resolve) => (grant = resolve)));
   f.delayShow(true);
-  const prompt = () =>
-    f.render(f.createElement(BrowserNotificationPrompt, { key: f.owner(), ownerId: f.owner() }));
+  const prompt = async () => f.render(await notificationStep(f));
   await prompt();
-  await f.click(0);
+  await f.click(1);
   await f.act(async () => f.window.dispatchEvent(new f.window.Event('focus')));
   await f.act(async () => grant('granted'));
   assert.equal(f.permissionRequests(), 1);
@@ -6991,7 +7875,7 @@ test('browser notifications close after delayed display when consent or their ow
   const confirmationVisibility = [disabledConfirmation.visible, reenabledConfirmation.visible];
   f.setOwner('notification-delayed-owner');
   await prompt();
-  await f.click(0);
+  await f.click(1);
   const retiredConfirmation = f.notifications.at(-1)!;
   await f.render(null);
   assert.equal(retiredConfirmation.closed, 0);
@@ -6999,7 +7883,7 @@ test('browser notifications close after delayed display when consent or their ow
   assert.equal(retiredConfirmation.visible, false);
   f.setOwner('notification-active-owner');
   await prompt();
-  await f.click(0);
+  await f.click(1);
   const activeConfirmation = f.notifications.at(-1)!;
   activeConfirmation.show();
   assert.equal(activeConfirmation.visible, true);
@@ -7126,9 +8010,8 @@ test('browser notification support requires shared locking before asking for per
   assert.equal(f.permissionRequests(), 0);
 });
 
-test('native notification introduction recovers settings-read failures before saving opt-in', async (t) => {
+test('native notification setup step recovers settings-read failures before saving opt-in', async (t) => {
   const f = await notificationPage(t);
-  const { ChatNotifications } = await import('../src/web/components/chat-notifications.tsx');
   let reads = 0;
   const writes: unknown[] = [];
   f.native({
@@ -7143,20 +8026,15 @@ test('native notification introduction recovers settings-read failures before sa
       return value;
     },
   });
-  await f.render(
-    f.createElement(ChatNotifications, {
-      ownerId: f.owner(),
-      messageId: 'notification-retry-introduction',
-    }),
-  );
+  await f.render(await notificationStep(f));
   assert.ok(f.document.querySelector('[role="alert"]'));
   assert.equal(reads, 1);
   assert.deepEqual(writes, []);
-  await f.click(0);
+  await f.click(1);
   assert.equal(reads, 2);
   assert.deepEqual(writes, []);
   assert.equal(f.document.querySelector('[role="alert"]'), null);
-  await f.click(0);
+  await f.click(1);
   assert.deepEqual(writes, [{ notifications: true }]);
   assert.equal(f.permissionRequests(), 0);
 });
@@ -8186,7 +9064,7 @@ test('startup reports require review and keep exact redacted content through sen
       phase: 'error',
       error: `Synthetic failure for ${privateName} ${secret}`,
       details: 'HTTP 503',
-      failure: { class: 'Error', httpStatus: 503 },
+      failure: { class: 'Error', httpStatus: 503, wslCode: 'ERROR_FILE_EXISTS' },
     },
     delivery: {
       configured: true,
@@ -8223,6 +9101,7 @@ test('startup reports require review and keep exact redacted content through sen
   ])
     assert.ok(!content.includes(value), value);
   assert.match(content, /503/);
+  assert.equal(JSON.parse(content).startup.failure.wslCode, 'ERROR_FILE_EXISTS');
   assert.ok(!content.includes('2026-11-19T'));
   assert.equal(typeof JSON.parse(content).startupLog.entries[0].ageMs, 'number');
   options.startupLog.entries = [
@@ -9262,7 +10141,7 @@ test('startup not-sent evidence binds an expired review and survives a clock cha
   assert.equal((await service.context()).notSentSubmissionId, undefined);
 });
 
-test('startup facts omit every prose shape without pattern matching or code inference', () => {
+test('startup facts omit every prose shape', () => {
   const values = [
     '/Applications/Synthetic Owner/profile/workspaces/synthetic-private-contract.docx',
     String.raw`C:\Synthetic Owner\profile\synthetic-private-contract.docx`,
@@ -9340,12 +10219,86 @@ test('startup facts keep only structured bounded codes and do not call getters o
     exitCode: 4294967295,
     signal: 'SIGTERM',
   });
+  assert.deepEqual(
+    startupErrorFacts({
+      code: 'NOD_WSL_REQUIRED',
+      step: 'import',
+      exitCode: 4294967295,
+      wslCode: 'ERROR_FILE_EXISTS',
+    }),
+    {
+      detailsOmitted: true,
+      exitCode: 4294967295,
+      code: 'NOD_WSL_REQUIRED',
+      step: 'import',
+      wslCode: 'ERROR_FILE_EXISTS',
+    },
+  );
+  assert.deepEqual(
+    startupErrorFacts({
+      name: 'HypotheticalVendorError',
+      code: 'NOD_HYPOTHETICAL_FAILURE',
+      errno: 'EAGAIN',
+      step: 'create',
+      wslCode: 'HCS_E_CONNECTION_TIMEOUT',
+    }),
+    {
+      detailsOmitted: true,
+      class: 'HypotheticalVendorError',
+      errno: 'EAGAIN',
+      code: 'NOD_HYPOTHETICAL_FAILURE',
+      step: 'create',
+      wslCode: 'HCS_E_CONNECTION_TIMEOUT',
+    },
+  );
+  assert.deepEqual(
+    startupErrorFacts({
+      name: 'Synthetic Owner Error',
+      code: 'nod synthetic-private code',
+      errno: 'synthetic-private@example.test',
+      step: 'C:\\Users\\Synthetic Owner',
+      wslCode: 'C:\\Users\\Synthetic Owner\\ext4.vhdx',
+    }),
+    { detailsOmitted: true },
+  );
+  const connection = Object.assign(new Error('synthetic-private connect detail'), {
+    code: 'UND_ERR_CONNECT_TIMEOUT',
+  });
+  assert.deepEqual(
+    startupErrorFacts(
+      new Error('synthetic-private wrapper', {
+        cause: new TypeError('fetch failed', { cause: connection }),
+      }),
+    ),
+    { detailsOmitted: true, class: 'Error', errno: 'UND_ERR_CONNECT_TIMEOUT' },
+  );
+  const cleanup = Object.assign(new Error('synthetic-private stop'), {
+    code: 'NOD_RUNTIME_STOP_FAILED',
+  });
+  const primary = Object.assign(new Error('synthetic-private start'), {
+    code: 'NOD_COMPUTER_PROTECTION_FAILED',
+  });
+  assert.deepEqual(
+    startupErrorFacts(
+      Object.assign(new AggregateError([primary, cleanup], 'synthetic', { cause: cleanup }), {
+        step: 'start',
+      }),
+    ),
+    {
+      detailsOmitted: true,
+      class: 'Error',
+      code: 'NOD_COMPUTER_PROTECTION_FAILED',
+      step: 'start',
+    },
+  );
   const poisoned = Object.defineProperties(
     {},
     Object.fromEntries(
       [
         'name',
         'code',
+        'step',
+        'wslCode',
         'syscall',
         'status',
         'phase',
@@ -9354,6 +10307,8 @@ test('startup facts keep only structured bounded codes and do not call getters o
         'error',
         'failure',
         'message',
+        'cause',
+        'errors',
       ].map((key) => [
         key,
         {
@@ -9396,6 +10351,8 @@ test('startup facts keep only structured bounded codes and do not call getters o
     undefined,
   );
   assert.equal(calls, 0);
+  assert.equal(startupEventFacts('wake_recovery', {}).event, 'wake_recovery');
+  assert.equal(startupEventFacts('synthetic-private-event', {}).event, 'diagnostic_text_omitted');
   for (const value of [-1, 1.5, Infinity, NaN, 86400001])
     assert.equal(startupEventFacts('update', { durationMs: value }).durationMs, undefined);
   assert.equal(
