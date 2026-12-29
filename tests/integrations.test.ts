@@ -49,6 +49,7 @@ import {
   IntegrationConnectionError,
   IntegrationInboxTransientError,
   IntegrationPermissionError,
+  ScheduledAppReadError,
   awaitScheduledReadRetry,
   randomScheduledReadRetryDelayMs,
   scheduledReadRetryDelayMaxMs,
@@ -61,6 +62,7 @@ import {
 import { createComposioProvider } from '../src/providers/composio/integrations.ts';
 import { createComposioProxy } from '../src/providers/composio/proxy.ts';
 import { logFailure, withFailureLog } from '../src/server/failure-log.ts';
+import { serviceFailureReason } from '../src/server/analytics-connections.ts';
 import { serviceEnvironment } from '../src/providers/process.ts';
 import { createIntegrationIdentityCheckpoint } from '../src/server/integration-identity.ts';
 import { createIntegrationBrowser } from '../src/server/integration-browser.ts';
@@ -573,11 +575,7 @@ test(
                 ? Object.fromEntries(
                     Object.keys(definition.environment).map((name) => [
                       name,
-                      name.endsWith('_ID')
-                        ? '42'
-                        : name.endsWith('_EMAIL')
-                          ? 'synthetic@example.test'
-                          : 'synthetic-private-cli-token',
+                      name.endsWith('_ID') ? '42' : 'synthetic-private-cli-token',
                     ]),
                   )
                 : { token: 'synthetic-private-api-token' };
@@ -4708,15 +4706,10 @@ test('managed authorization bounds streamed response bytes before parsing and ca
             JSON.stringify({
               redirectUrl: 'https://proxy.example.test/v1/connect/pair?ticket=synthetic',
               transactionId,
-              padding:
-                variant === 'utf8-split'
-                  ? 'é'
-                  : variant === 'utf8-overflow'
-                    ? 'é'.repeat(20_000)
-                    : 'x'.repeat(50_000),
+              padding: variant === 'utf8-overflow' ? 'é'.repeat(20_000) : 'x'.repeat(50_000),
             }),
           );
-          const size = variant === 'utf8-split' ? 1 : 1024;
+          const size = 1024;
           total = Math.ceil(bytes.length / size);
           return new Response(
             new ReadableStream<Uint8Array>(
@@ -6397,7 +6390,7 @@ test(
     const ownerId = 'local-development';
     const grantVault = await createAppGrantVault(f.pool, {
       ownerId,
-      keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 1) },
+      keyStore: { configured: true, getKey: async () => Buffer.alloc(32, 1) },
     });
     for (const desktop of [false, true]) {
       const resumed: string[] = [];
@@ -6623,7 +6616,7 @@ test(
           baseUrl,
           grantVault: await createAppGrantVault(f.pool, {
             ownerId,
-            keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 2) },
+            keyStore: { configured: true, getKey: async () => Buffer.alloc(32, 2) },
           }),
           resumeConnection,
           transport: {
@@ -7567,7 +7560,7 @@ test(
     const ownerId = 'local-development';
     const grantVault = await createAppGrantVault(f.pool, {
       ownerId,
-      keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 1) },
+      keyStore: { configured: true, getKey: async () => Buffer.alloc(32, 1) },
     });
     const states: string[] = [];
     const issuer = 'https://auth.fixture.example';
@@ -8025,7 +8018,7 @@ test(
     const ownerId = 'local-development';
     const grantVault = await createAppGrantVault(f.pool, {
       ownerId,
-      keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 1) },
+      keyStore: { configured: true, getKey: async () => Buffer.alloc(32, 1) },
     });
     const transport = {
       validateEndpoint: async (endpoint: string) => endpoint,
@@ -9446,7 +9439,6 @@ function composioProxyFixture(
     ownerId,
     userId: ownerId,
     configurationId: 'synthetic-proxy-configuration',
-    origin: 'https://proxy.fixture.invalid',
     initialize: async () => {},
     ownsConnectionUrl: (url) => new URL(url).origin === 'https://proxy.fixture.invalid',
     connectionStatus: async () => ({ pairingConfirmed: false }),
@@ -9517,14 +9509,12 @@ async function managedReconnectFixture(
     assert.fail('Reconnect must use the auth config bound to the original account.');
   });
   t.mock.method(raw.connectedAccounts, 'retrieve', async (id: string) => {
-    await control.pause('account', id);
     const account = accounts.get(id);
     if (!account)
       throw Object.assign(new Error('synthetic-private-account-detail'), { status: 404 });
     return structuredClone(account);
   });
   t.mock.method(raw.connectedAccounts, 'delete', async (id: string) => {
-    await control.pause('delete', id);
     removed.push(id);
     accounts.delete(id);
     return { success: true };
@@ -9539,7 +9529,6 @@ async function managedReconnectFixture(
   t.mock.method(transport, 'create', async (config: Record<string, unknown>) => {
     const id = `recovery-session-${++nextSession}`;
     configurations.set(id, config);
-    await control.pause('create', id);
     return snapshot(id);
   });
   const authorize = async (
@@ -9609,11 +9598,6 @@ async function managedReconnectFixture(
       };
     },
   );
-  t.mock.method(client.tools, 'getRawComposioToolBySlug', async (slug: string) => ({
-    slug,
-    name: slug,
-    tags: ['readOnlyHint'],
-  }));
   t.mock.method(
     raw.triggerInstances,
     'upsert',
@@ -9691,7 +9675,6 @@ async function managedReconnectFixture(
     accounts,
     emails,
     control,
-    configurations,
     profiles,
     links,
     removed,
@@ -9700,7 +9683,6 @@ async function managedReconnectFixture(
     executed,
     resumed,
     ownerId,
-    authConfigId,
     connectionId,
     row,
     reconnect,
@@ -11385,7 +11367,7 @@ test(
       const key = randomBytes(32);
       const grantVault = await createAppGrantVault(pool, {
         ownerId: owner,
-        keyStore: { id: 'fixture', configured: true, getKey: async () => key },
+        keyStore: { configured: true, getKey: async () => key },
       });
       const calls: unknown[] = [];
       const discovered = await createDiscoveredConnections(pool, {
@@ -11530,7 +11512,7 @@ test(
       const key = randomBytes(32);
       const grantVault = await createAppGrantVault(pool, {
         ownerId: owner,
-        keyStore: { id: 'fixture', configured: true, getKey: async () => key },
+        keyStore: { configured: true, getKey: async () => key },
       });
       async function fixture() {
         const connectionId = randomUUID();
@@ -11936,7 +11918,7 @@ test(
       const key = randomBytes(32);
       const grantVault = await createAppGrantVault(pool, {
         ownerId: owner,
-        keyStore: { id: 'fixture', configured: true, getKey: async () => key },
+        keyStore: { configured: true, getKey: async () => key },
       });
       let refresh = false;
       let requests = 0;
@@ -12034,7 +12016,7 @@ test(
       const key = randomBytes(32);
       const grantVault = await createAppGrantVault(pool, {
         ownerId: owner,
-        keyStore: { id: 'fixture', configured: true, getKey: async () => key },
+        keyStore: { configured: true, getKey: async () => key },
       });
       const environments: Array<Record<string, string>> = [];
       const discovered = await createDiscoveredConnections(pool, {
@@ -12921,6 +12903,140 @@ test('account-bound Composio sessions search only owned toolkits without waiting
   });
 });
 
+test('a connected Google Sheets search keeps its own tools when Composio also returns one named for another app', async (t) => {
+  const client = new Composio({
+    apiKey: 'fixture-key-never-live',
+    baseURL: 'https://proxy.fixture.invalid',
+    allowTracking: false,
+    disableVersionCheck: true,
+    fileUploadDirs: false,
+  });
+  t.mock.method(client.sessions, 'create', async () => ({
+    sessionId: 'fixture-session',
+    search: async () => ({
+      success: true,
+      error: null,
+      toolSchemas: {
+        GOOGLESHEETS_BATCH_GET: {
+          toolSlug: 'GOOGLESHEETS_BATCH_GET',
+          toolkit: 'googlesheets',
+          inputSchema: { type: 'object' },
+        },
+        GOOGLEDRIVE_FIND_FILE: {
+          toolSlug: 'GOOGLEDRIVE_FIND_FILE',
+          toolkit: 'googlesheets',
+          inputSchema: { type: 'object' },
+        },
+      },
+      results: [{ useCase: 'Read a spreadsheet', primaryToolSlugs: ['GOOGLESHEETS_BATCH_GET'] }],
+    }),
+  }));
+  const provider = createComposioProvider({ proxy: composioProxyFixture(client) });
+  const session = await provider.createSession(
+    'fixture-owner',
+    { googlesheets: ['owned-sheets-account'] },
+    AbortSignal.timeout(1000),
+  );
+  const found = await session.search('Read a spreadsheet');
+  assert.deepEqual(Object.keys(found.tools as object), ['GOOGLESHEETS_BATCH_GET']);
+  assert.deepEqual(found.suggestions, [
+    { useCase: 'Read a spreadsheet', primaryToolSlugs: ['GOOGLESHEETS_BATCH_GET'] },
+  ]);
+});
+
+test(
+  'a connected Google Sheets action runs after search and an unconnected app is named in its refusal',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    t.mock.method(globalThis, 'fetch', async () => assert.fail('Unexpected external request.'));
+    const database = await hostedDatabase();
+    const pool = database.pool;
+    t.after(() => database.close());
+    const client = new Composio({
+      apiKey: 'fixture-key-never-live',
+      baseURL: 'https://proxy.fixture.invalid',
+      allowTracking: false,
+      disableVersionCheck: true,
+      fileUploadDirs: false,
+    });
+    t.mock.method(client.getClient().toolkits, 'list', async () => ({
+      items: [],
+      next_cursor: null,
+    }));
+    t.mock.method(client.sessions, 'delete', async () => {});
+    const execution = t.mock.fn(
+      async (_action: string, _args: unknown, _selected: { account: string }) => ({
+        data: { valueRanges: [] },
+        error: null,
+        resultType: 'completed',
+      }),
+    );
+    const create = t.mock.method(
+      client.sessions,
+      'create',
+      async (_owner: string, _config: { toolkits: string[] }) => ({
+        sessionId: 'sheets-session',
+        search: async () => ({
+          success: true,
+          error: null,
+          toolSchemas: {
+            GOOGLESHEETS_BATCH_GET: {
+              toolSlug: 'GOOGLESHEETS_BATCH_GET',
+              toolkit: 'googlesheets',
+              inputSchema: { type: 'object' },
+            },
+            GOOGLEDRIVE_FIND_FILE: {
+              toolSlug: 'GOOGLEDRIVE_FIND_FILE',
+              toolkit: 'googlesheets',
+              inputSchema: { type: 'object' },
+            },
+          },
+          results: [],
+        }),
+        execute: execution,
+      }),
+    );
+    const provider = createComposioProvider({
+      proxy: composioProxyFixture(client, 'local-development'),
+    });
+    const integrations = await createIntegrations(pool, {
+      ownerId: 'local-development',
+      provider,
+      baseUrl: 'http://localhost:4310',
+      wake: async () => {},
+    });
+    const sheets = await pool.query<{ id: string }>(
+      `INSERT INTO app_connections(owner_id,slug,account_id,provider_id,account_active,account_checked_at,configuration_id)
+       VALUES('local-development','googlesheets','sheets-account','composio',true,now(),$1) RETURNING id`,
+      [provider.configurationId],
+    );
+    const search = (await integrations.execute('local-development', 'SEARCH_TOOLS', {
+      query: 'Read a spreadsheet',
+    })) as { tools: Record<string, unknown> };
+    assert.deepEqual(Object.keys(search.tools), ['GOOGLESHEETS_BATCH_GET']);
+    await integrations.execute('local-development', 'GOOGLESHEETS_BATCH_GET', {
+      connectionId: sheets.rows[0]!.id,
+      spreadsheet_id: 'synthetic-sheet',
+    });
+    assert.equal(execution.mock.callCount(), 1);
+    assert.deepEqual(execution.mock.calls[0]!.arguments.slice(0, 3), [
+      'GOOGLESHEETS_BATCH_GET',
+      { spreadsheet_id: 'synthetic-sheet' },
+      { account: 'sheets-account' },
+    ]);
+    assert.deepEqual(
+      create.mock.calls.map((call) => (call.arguments[1] as { toolkits: string[] }).toolkits),
+      [['googlesheets'], ['googlesheets']],
+    );
+    await assert.rejects(
+      integrations.prepare('local-development', 'GOOGLEDRIVE_FIND_FILE', {}),
+      (error: Error & { statusCode?: number }) =>
+        error.message === 'Connect Google Drive in Apps first.' && error.statusCode === 409,
+    );
+    assert.equal(execution.mock.callCount(), 1);
+  },
+);
+
 test('large Gmail searches hydrate visible schemas and exact names without loading the rest', async (t) => {
   const client = new Composio({
     apiKey: 'fixture-key-never-live',
@@ -12929,10 +13045,6 @@ test('large Gmail searches hydrate visible schemas and exact names without loadi
     disableVersionCheck: true,
     fileUploadDirs: false,
   });
-  t.mock.method(client.getClient().toolkits, 'list', async () => ({
-    items: [],
-    next_cursor: null,
-  }));
   const slugs = Array.from({ length: 25 }, (_, index) => `GMAIL_SYNTHETIC_${index}`);
   const incomplete = (slug: string) => ({
     toolSlug: slug,
@@ -13154,10 +13266,6 @@ test('Composio failure envelopes reject with the provider error', async (t) => {
     disableVersionCheck: true,
     fileUploadDirs: false,
   });
-  t.mock.method(client.getClient().toolkits, 'list', async () => ({
-    items: [],
-    next_cursor: null,
-  }));
   let result: Record<string, unknown> = {};
   let requestError: APIError | undefined;
   t.mock.method(client.sessions, 'create', async () => ({
@@ -13245,12 +13353,22 @@ test('Composio failure envelopes reject with the provider error', async (t) => {
         error: null,
         resultType: 'completed',
       },
-      undefined,
+      401,
     ],
     [
       'GMAIL_FETCH_EMAILS',
       {
         data: { successful: false, code: 500, error: 'Internal vendor error' },
+        error: null,
+        resultType: 'completed',
+      },
+      500,
+    ],
+    ['GMAIL_FETCH_EMAILS', { data: {}, error: 'HTTP 502: Bad gateway', resultType: 'failed' }, 502],
+    [
+      'GMAIL_FETCH_EMAILS',
+      {
+        data: { successful: false, code: 1001, error: 'Synthetic vendor code' },
         error: null,
         resultType: 'completed',
       },
@@ -13265,6 +13383,24 @@ test('Composio failure envelopes reject with the provider error', async (t) => {
         return true;
       },
     );
+  }
+  for (const [code, reason] of [
+    [401, 'authentication'],
+    [403, 'permission'],
+    [404, 'invalid_request'],
+    [429, 'rate_limited'],
+    [500, 'unavailable'],
+    [502, 'unavailable'],
+  ] as const) {
+    result = {
+      data: { successful: false, error: { code, message: 'Synthetic app failure' } },
+      error: null,
+      resultType: 'completed',
+    };
+    await assert.rejects(session.execute('GMAIL_FETCH_EMAILS', {}, 'fixture-account'), (error) => {
+      assert.equal(serviceFailureReason(error), reason);
+      return true;
+    });
   }
   for (const failure of [
     { error: 'HTTP 403: Permission denied.', data: {} },
@@ -13925,6 +14061,73 @@ test('a refused tool search or app request names the connection service reason a
       );
       return true;
     });
+  for (const [cause, expectedReason] of [
+    [new APIConnectionError({ message: 'synthetic reset' }), 'unavailable'],
+    [new APIConnectionTimeoutError(), 'timeout'],
+  ] as const) {
+    service.reply(() => {
+      throw cause;
+    });
+    for (const request of [
+      () => session.search('GMAIL_FETCH_EMAILS'),
+      () => session.execute('GMAIL_FETCH_EMAILS', {}, 'ca_fixture_wait'),
+    ])
+      await assert.rejects(request(), (error: Error & { reason?: string }) => {
+        assert.equal(error.reason, expectedReason);
+        return true;
+      });
+  }
+});
+
+test('SEARCH_TOOLS schema hydration batch timeout marks error with reason timeout even with a turn signal', async (t) => {
+  const client = new Composio({
+    apiKey: 'fixture-key-never-live',
+    baseURL: 'https://proxy.fixture.invalid',
+    allowTracking: false,
+    disableVersionCheck: true,
+    fileUploadDirs: false,
+  });
+  t.mock.method(client.getClient().toolkits, 'list', async () => ({
+    items: [],
+    next_cursor: null,
+  }));
+  t.mock.method(client.sessions, 'create', async () => ({
+    sessionId: 'fixture-session',
+    search: async () => ({
+      success: true,
+      error: null,
+      toolSchemas: {
+        GMAIL_SYNTHETIC_0: {
+          toolSlug: 'GMAIL_SYNTHETIC_0',
+          toolkit: 'gmail',
+          hasFullSchema: false,
+          schemaRef: {
+            tool: 'COMPOSIO_GET_TOOL_SCHEMAS',
+            args: { toolSlugs: ['GMAIL_SYNTHETIC_0'] },
+          },
+        },
+      },
+      results: [],
+    }),
+  }));
+  const batchTimeout = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => batchTimeout.signal);
+  t.mock.method(client.getClient().toolRouter.session, 'executeMeta', async () => {
+    batchTimeout.abort(
+      new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    );
+    throw new APIUserAbortError();
+  });
+  const provider = createComposioProvider({ proxy: composioProxyFixture(client) });
+  const session = await provider.createSession('fixture-owner', { gmail: ['owned-gmail-account'] });
+  const turn = new AbortController();
+  await assert.rejects(
+    session.search('Find messages', turn.signal),
+    (error: Error & { reason?: string }) => {
+      assert.equal(error.reason, 'timeout');
+      return true;
+    },
+  );
 });
 
 test(
@@ -14720,22 +14923,25 @@ test(
       await pool.query("DELETE FROM preferences WHERE owner_id='owner'");
       const limited = (await app.inject('/api/trust')).json();
       assert.deepEqual(limited.limit, { monthlyUsd: 1, reached: true });
-      assert.equal(Math.round(limited.month.backgroundUsd * 100) / 100, 0.6);
+      assert.equal(limited.month.proactiveUsd, 0);
       const reply = randomUUID();
       await pool.query(
         "INSERT INTO turns(id,owner_id,source,prompt,thread_id,session_id) VALUES($1,'owner','user','Owner reply',$2,$3)",
         [reply, conversation, scheduled],
       );
       await pool.query(
-        "INSERT INTO model_usage(id,owner_id,turn_id,cost_usd) VALUES('reply','owner',$1,0.2)",
+        `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,details) VALUES
+          ('reply','owner',$1,0.3,'{}'),
+          ('proactive','owner',NULL,0.2,'{"preparation":true}'),
+          ('foreign-proactive','other',NULL,0.4,'{"preparation":true}')`,
         [reply],
       );
-      assert.equal(
-        Math.round((await app.inject('/api/trust')).json().month.backgroundUsd * 100) / 100,
-        0.6,
+      const split = (await app.inject('/api/trust')).json();
+      assert.equal(split.month.proactiveUsd, 0.2);
+      assert.equal(split.preparation.spentUsd, 0.2);
+      await pool.query(
+        "DELETE FROM model_usage WHERE id IN ('reply','proactive','foreign-proactive')",
       );
-      await pool.query("DELETE FROM model_usage WHERE id='reply'");
-      assert.deepEqual(limited.month.outside, [{ kind: 'other', costUsd: 0.5 }]);
       assert.equal(await limit(null), null);
       assert.equal(await ledger.limitReached(), false);
       await limit(1.16);
@@ -14929,7 +15135,6 @@ test(
           .rows[0].n,
         0,
       );
-      await pool.query('ALTER TABLE turns ADD COLUMN IF NOT EXISTS session_id uuid');
       const task = randomUUID();
       const [started, answered, resumed] = [randomUUID(), randomUUID(), randomUUID()];
       await pool.query(
@@ -15060,7 +15265,6 @@ test(
       let transcriptionRequests = 0;
       let speechReady = false;
       const speech = speechLedger.speech({
-        id: 'fixture',
         configured: false,
         get transcriptionConfigured() {
           return speechReady;
@@ -16141,9 +16345,103 @@ test(
           return true;
         },
       );
+      const refused = new ScheduledAppReadError(
+        'The connection service refused the scheduled read.',
+      );
+      await assert.rejects(
+        f.service.executeApproved(
+          owner,
+          'GITHUB_LIST_REPOSITORIES',
+          prepared,
+          undefined,
+          undefined,
+          undefined,
+          async () => {
+            throw refused;
+          },
+        ),
+        (error: unknown) => {
+          assert.equal(error, refused);
+          assert.equal(error instanceof ScheduledAppReadError, true);
+          assert.equal((error as ScheduledAppReadError).refused, true);
+          assert.equal((error as { notRun?: boolean }).notRun, true);
+          return true;
+        },
+      );
       assert.equal(f.executed.length, beforeExecutions);
       assert.equal(captured.filter((event) => event.event === 'service_used').length, beforeEvents);
     });
+    await t.test('beforeDispatch ScheduledAppReadError is rethrown unchanged', async () => {
+      const beforeExecutions = f.executed.length;
+      const unresolved = new ScheduledAppReadError('Synthetic scheduled read unresolved.');
+      await assert.rejects(
+        f.service.executeApproved(
+          owner,
+          'GITHUB_LIST_REPOSITORIES',
+          prepared,
+          undefined,
+          undefined,
+          undefined,
+          async () => {
+            throw unresolved;
+          },
+        ),
+        (error: unknown) => {
+          assert.equal(error, unresolved);
+          assert.ok(error instanceof ScheduledAppReadError);
+          return true;
+        },
+      );
+      assert.equal(f.executed.length, beforeExecutions);
+    });
+    await t.test(
+      'scheduled SEARCH_TOOLS retry calls beforeDispatch and stops without calling session.search when a Composio pause starts',
+      async () => {
+        const originalCreateSession = f.provider.createSession;
+        const originalSearch = f.session.search;
+        let paused = false;
+        let searchCalls = 0;
+        const unresolved = new ScheduledAppReadError(
+          'The connection service paused before the scheduled search retry.',
+        );
+        f.provider.createSession = async (...args) => {
+          const session = await originalCreateSession(...args);
+          paused = true;
+          return session;
+        };
+        f.session.search = async (...args) => {
+          searchCalls++;
+          return originalSearch(...args);
+        };
+        try {
+          await assert.rejects(
+            f.service.execute(
+              owner,
+              'SEARCH_TOOLS',
+              { query: 'GITHUB_LIST_REPOSITORIES' },
+              undefined,
+              undefined,
+              undefined,
+              'read',
+              false,
+              async () => {
+                if (paused) throw unresolved;
+              },
+            ),
+            (error: unknown) => {
+              assert.equal(error, unresolved);
+              assert.ok(error instanceof ScheduledAppReadError);
+              assert.equal((error as { notRun?: boolean }).notRun, true);
+              return true;
+            },
+          );
+          assert.equal(searchCalls, 0);
+        } finally {
+          f.provider.createSession = originalCreateSession;
+          f.session.search = originalSearch;
+        }
+      },
+    );
     const execute = f.session.execute;
     for (const status of [400, 429, 503]) {
       f.session.execute = async () => {
@@ -16606,9 +16904,6 @@ test('generic source privacy checks hide access mail and cannot delay Stop', asy
   let release: () => void = () => {};
   let begin: () => void = () => {};
   let hold = false;
-  let entered = new Promise<void>((resolve) => {
-    begin = resolve;
-  });
   const pending = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -16679,7 +16974,7 @@ test('generic source privacy checks hide access mail and cannot delay Stop', asy
   for (const value of [secret, 'records:feed', 'Private feed', '843921', 'item/1'])
     assert.equal(JSON.stringify(analytics).includes(value), false);
   hold = true;
-  entered = new Promise<void>((resolve) => {
+  const entered = new Promise<void>((resolve) => {
     begin = resolve;
   });
   const controller = new AbortController();
@@ -17086,3 +17381,68 @@ test(
     }
   },
 );
+
+test('discovered OAuth revoke posts RFC 7009 token revocation and reports unsupported or failed outcomes', async () => {
+  const calls: Array<{ url: string; auth: string | null; body: string }> = [];
+  let status = 200;
+  const oauth = createDiscoveredOAuth(
+    async (input, init) => {
+      const request = new Request(input, init);
+      calls.push({
+        url: request.url,
+        auth: request.headers.get('authorization'),
+        body: await request.text(),
+      });
+      return new Response(null, { status });
+    },
+    async (url) => url,
+  );
+  const baseState = {
+    redirectUri: 'https://nod.example.test/api/apps/callback',
+    clientInformation: { client_id: 'synthetic-client', client_secret: 'synthetic-secret' },
+    tokens: {
+      access_token: 'synthetic-access',
+      refresh_token: 'synthetic-refresh',
+      token_type: 'Bearer',
+    },
+    discovery: {
+      authorizationServerUrl: 'https://auth.example.test',
+      authorizationServerMetadata: {
+        issuer: 'https://auth.example.test',
+        revocation_endpoint: 'https://auth.example.test/revoke',
+      },
+    },
+  };
+
+  assert.deepEqual(await oauth.revoke!('https://mcp.example.test', baseState), {
+    status: 'revoked',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.url, 'https://auth.example.test/revoke');
+  assert.equal(
+    calls[0]?.auth,
+    `Basic ${Buffer.from('synthetic-client:synthetic-secret').toString('base64')}`,
+  );
+  assert.equal(new URLSearchParams(calls[0]?.body).get('token'), 'synthetic-refresh');
+  assert.equal(new URLSearchParams(calls[0]?.body).get('token_type_hint'), 'refresh_token');
+  assert.equal(new URLSearchParams(calls[1]?.body).get('token'), 'synthetic-access');
+  assert.equal(new URLSearchParams(calls[1]?.body).get('token_type_hint'), 'access_token');
+
+  status = 401;
+  const failed = await oauth.revoke!('https://mcp.example.test', baseState);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.reason, /HTTP 401/);
+  assert.equal(failed.reason.includes('synthetic-secret'), false);
+  assert.equal(failed.reason.includes('synthetic-refresh'), false);
+
+  const withoutEndpoint = {
+    ...baseState,
+    discovery: {
+      authorizationServerUrl: 'https://auth.example.test',
+      authorizationServerMetadata: { issuer: 'https://auth.example.test' },
+    },
+  };
+  assert.deepEqual(await oauth.revoke!('https://mcp.example.test', withoutEndpoint), {
+    status: 'unsupported',
+  });
+});

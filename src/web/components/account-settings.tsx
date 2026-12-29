@@ -9,23 +9,30 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ArrowUpRight } from './icons';
+import { ArrowUpRightIcon, CheckIcon, CopyIcon } from '../ui/icons';
 import type { AccountControls, AccountTab } from './account-menu';
-import { Switch } from './check-controls';
-import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Notice } from './ui';
+import { Switch } from '../ui/switch';
+import { Button } from '../ui/button';
+import { Dialog, DialogActions, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog';
+import { Notice } from '../ui/notice';
 import { DataSharing } from './data-sharing';
-import { SettingRow } from './setting-row';
+import { SettingRow } from '../ui/setting-row';
+import { ToolOutputRetention } from './tool-output-retention';
 import { LocalFilesSettings } from './local-files-settings';
-import { ChromeBrowserSettings } from './chrome-browser-settings';
 import { ComputerUseSettings } from './computer-use-settings';
 import { ModelSettings } from './models';
 import { VoiceSettings } from './voice-settings';
 import { Memory, type MemoryNavigationState } from '../pages/memory';
 import { GeneralPreferences, QuietHours } from './settings-preferences';
-import { SettingsDraftContext, useSettingsDrafts } from './settings-drafts';
+import {
+  SettingsDraftContext,
+  useSettingsDrafts,
+  type RegisteredSettingsDraft,
+} from './settings-drafts';
 import { BrowserNotificationSettings } from './browser-notifications';
 import { useDesktopSettings } from './desktop-settings';
 import {
+  clientPlatform,
   desktopRuntimeAvailable,
   desktopSettingsAvailable,
   removeDesktopData,
@@ -36,22 +43,12 @@ import { captureAnalytics, type AnalyticsProperties } from '../lib/analytics';
 import { errorMessage } from '../lib/api';
 
 import { isSettingsPage, settingsSections } from '../lib/settings-sections';
+import './account-region.css';
+import './account-settings.css';
+import '../pages/usage.css';
 
-const Usage = lazy(() =>
-  Promise.all([
-    import('../pages/usage'),
-    import('../pages/usage.css'),
-    import('./workspace-command.css'),
-    import('./vault-details.css'),
-  ]).then(([m]) => ({ default: m.Usage })),
-);
-const Vault = lazy(() =>
-  Promise.all([
-    import('../pages/vault'),
-    import('../pages/usage.css'),
-    import('./vault-details.css'),
-  ]).then(([m]) => ({ default: m.Vault })),
-);
+const Usage = lazy(() => import('../pages/usage').then((m) => ({ default: m.Usage })));
+const Vault = lazy(() => import('../pages/vault').then((m) => ({ default: m.Vault })));
 
 export function AccountSettings({
   account,
@@ -74,6 +71,7 @@ export function AccountSettings({
 }) {
   const id = useId();
   const desktop = desktopSettingsAvailable();
+  const remoteDesktop = clientPlatform().kind === 'desktop-remote';
   const native = useDesktopSettings(desktop && open);
   const { drafts, register } = useSettingsDrafts();
   const selected =
@@ -82,12 +80,19 @@ export function AccountSettings({
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [review, setReview] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState('');
   const [privacyError, setPrivacyError] = useState('');
+  const [analyticsIdCopied, setAnalyticsIdCopied] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [skillImport, setSkillImport] = useState(0);
   const [pagesVisited, setPagesVisited] = useState(false);
   if (!pagesVisited && (section === 'usage' || section === 'vault')) setPagesVisited(true);
+  useEffect(() => {
+    if (!analyticsIdCopied) return;
+    const timer = setTimeout(() => setAnalyticsIdCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [analyticsIdCopied]);
   const content = useRef<HTMLDivElement | null>(null);
   const reviewTitle = useRef<HTMLHeadingElement>(null);
   const exitAction = useRef<(() => void) | null>(null);
@@ -105,6 +110,7 @@ export function AccountSettings({
   current.current = { drafts, busy };
   const changed = drafts.filter((draft) => draft.changes.length);
   const changes = changed.flatMap((draft) => draft.changes);
+  const footerChanges = changed.filter((draft) => !draft.inline).flatMap((draft) => draft.changes);
   const recorded = useRef('');
   const runExit = useCallback((action: () => void) => {
     allowExit.current = true;
@@ -121,6 +127,7 @@ export function AccountSettings({
       }
       if (current.current.drafts.some((draft) => draft.changes.length)) {
         exitAction.current = action;
+        setLeaving(true);
         setReview(true);
         return false;
       }
@@ -160,13 +167,18 @@ export function AccountSettings({
     if (!open) {
       setReview(false);
       exitAction.current = null;
+      setLeaving(false);
       return;
     }
     setError('');
     memorySourceView.current = null;
     const frame = requestAnimationFrame(() => {
       content.current?.scrollTo({ top: 0 });
-      document.getElementById(`${id}-${selected.id}`)?.focus({ preventScroll: true });
+      const heading = document.getElementById(`${id}-${selected.id}`);
+      const target = heading?.checkVisibility()
+        ? heading
+        : heading?.parentElement?.querySelector<HTMLElement>('[data-vault-title]');
+      target?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
   }, [open, selected.id, openRequest]);
@@ -181,7 +193,9 @@ export function AccountSettings({
   }, [open, openRequest, section]);
   async function saveAll(leave: boolean) {
     if (current.current.busy) return;
-    const pending = current.current.drafts.filter((draft) => draft.changes.length);
+    const scoped = (drafts: RegisteredSettingsDraft[]) =>
+      drafts.filter((draft) => leave || !draft.inline);
+    const pending = scoped(current.current.drafts).filter((draft) => draft.changes.length);
     setSaving(true);
     setError('');
     let success = true;
@@ -201,7 +215,7 @@ export function AccountSettings({
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     if (!active.current) return;
     setSaving(false);
-    if (!success || current.current.drafts.some((draft) => draft.changes.length)) {
+    if (!success || scoped(current.current.drafts).some((draft) => draft.changes.length)) {
       setError('Some changes still need attention. Your edits are kept.');
       return;
     }
@@ -209,17 +223,19 @@ export function AccountSettings({
     if (leave && exitAction.current) {
       const action = exitAction.current;
       exitAction.current = null;
+      setLeaving(false);
       runExit(action);
     }
   }
   function discardAll(leave: boolean) {
     if (current.current.busy) return;
-    for (const draft of current.current.drafts) draft.discard();
+    for (const draft of current.current.drafts) if (leave || !draft.inline) draft.discard();
     setError('');
     setReview(false);
     if (leave && exitAction.current) {
       const action = exitAction.current;
       exitAction.current = null;
+      setLeaving(false);
       runExit(action);
     }
   }
@@ -243,6 +259,7 @@ export function AccountSettings({
         }}
       >
         <DialogContent
+          bare
           className="account-settings settings-dialog"
           initialFocus={() => document.getElementById(`${id}-${selected.id}`)}
           finalFocus={false}
@@ -256,7 +273,7 @@ export function AccountSettings({
                   <Notice>
                     {native.error}
                     {!native.settings && (
-                      <Button variant="ghost" size="sm" onClick={() => void native.refresh()}>
+                      <Button variant="ghost" onClick={() => void native.refresh()}>
                         Try again
                       </Button>
                     )}
@@ -270,20 +287,15 @@ export function AccountSettings({
                   <h2 id={`${id}-general`} tabIndex={-1}>
                     General
                   </h2>
-                  <GeneralPreferences account={account} native={native} desktop={desktop} />
-                  {onReplayOnboarding && (
-                    <section className="account-region">
-                      <SettingRow label="Onboarding">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => requestExit(onReplayOnboarding)}
-                        >
-                          Replay onboarding
-                        </Button>
-                      </SettingRow>
-                    </section>
-                  )}
+                  <GeneralPreferences
+                    account={account}
+                    native={native}
+                    desktop={desktop}
+                    versionLabel={remoteDesktop ? 'Server version' : 'Version'}
+                    onReplayOnboarding={
+                      onReplayOnboarding && (() => requestExit(onReplayOnboarding))
+                    }
+                  />
                 </section>
                 <section
                   className="settings-category"
@@ -301,7 +313,8 @@ export function AccountSettings({
                       >
                         <Switch
                           checked={native.settings?.notifications ?? false}
-                          disabled={native.busy || !native.settings}
+                          disabled={!native.settings}
+                          readOnly={native.busy}
                           aria-label="Notifications"
                           onCheckedChange={(notifications) =>
                             void native.save({ notifications }).catch(() => {})
@@ -311,9 +324,8 @@ export function AccountSettings({
                       <SettingRow label="Play a sound">
                         <Switch
                           checked={native.settings?.notificationSound ?? false}
-                          disabled={
-                            native.busy || !native.settings || !native.settings.notifications
-                          }
+                          disabled={!native.settings?.notifications}
+                          readOnly={native.busy}
                           aria-label="Play a sound"
                           onCheckedChange={(notificationSound) =>
                             void native.save({ notificationSound }).catch(() => {})
@@ -351,10 +363,8 @@ export function AccountSettings({
                   aria-labelledby={`${id}-memory`}
                   hidden={section !== 'memory'}
                 >
-                  <h2 id={`${id}-memory`} tabIndex={-1}>
-                    Memory
-                  </h2>
                   <Memory
+                    headingId={`${id}-memory`}
                     onDone={() => requestExit(() => onOpenChange(false))}
                     onOpenSource={source}
                     initialView={
@@ -387,11 +397,7 @@ export function AccountSettings({
                   aria-labelledby={`${id}-computer`}
                   hidden={section !== 'computer'}
                 >
-                  <h2 id={`${id}-computer`} tabIndex={-1}>
-                    Computer use
-                  </h2>
-                  <ComputerUseSettings />
-                  <ChromeBrowserSettings />
+                  <ComputerUseSettings hidden={section !== 'computer'} titleId={`${id}-computer`} />
                 </section>
                 {pagesVisited && (
                   <Suspense fallback={null}>
@@ -402,13 +408,15 @@ export function AccountSettings({
                         aria-labelledby={`${id}-${page}`}
                         hidden={section !== page}
                       >
-                        <h2 id={`${id}-${page}`} tabIndex={-1}>
-                          {page === 'usage' ? 'Usage' : 'Vault'}
-                        </h2>
                         {page === 'usage' ? (
-                          <Usage hidden={section !== 'usage'} />
+                          <Usage hidden={section !== 'usage'} titleId={`${id}-usage`} />
                         ) : (
-                          <Vault hidden={section !== 'vault'} />
+                          <>
+                            <h2 id={`${id}-vault`} tabIndex={-1}>
+                              Vault
+                            </h2>
+                            <Vault hidden={section !== 'vault'} />
+                          </>
                         )}
                       </section>
                     ))}
@@ -423,18 +431,18 @@ export function AccountSettings({
                     Privacy & data
                   </h2>
                   <DataSharing
-                    className="settings-data-sharing"
+                    className="text-link settings-data-sharing"
                     usage={account.usageData}
                     traces={account.traces}
                   />
                   <section className="account-region">
                     <SettingRow
                       label="Share usage data"
-                      description="Share how you use Nod, including your onboarding answers and your email if you gave it, without your messages or screen recordings."
+                      description="Help improve Nod by sharing how you use the app, your onboarding answers, and your email if you gave it. Chat messages and screen recordings are excluded."
                     >
                       <Switch
                         checked={account.usageData}
-                        disabled={account.saving}
+                        readOnly={account.saving}
                         aria-label="Share usage data"
                         onCheckedChange={(usageData) => {
                           setPrivacyError('');
@@ -453,7 +461,7 @@ export function AccountSettings({
                       >
                         <Switch
                           checked={account.traces}
-                          disabled={account.saving}
+                          readOnly={account.saving}
                           aria-label="Share conversation traces"
                           onCheckedChange={(traces) => {
                             setPrivacyError('');
@@ -465,12 +473,67 @@ export function AccountSettings({
                       </SettingRow>
                     </section>
                   )}
+                  {account.analyticsId && (
+                    <section className="account-region">
+                      <SettingRow
+                        label={remoteDesktop ? 'Server Analytics ID' : 'Analytics ID'}
+                        description={
+                          <>
+                            To request deletion of your usage data or conversation traces, send this
+                            ID, and your email if you shared it, to{' '}
+                            <a href="mailto:privacy@n8n.io">privacy@n8n.io</a>.{' '}
+                            {remoteDesktop
+                              ? 'Also include your Desktop Analytics ID (from Nod → Copy Desktop Analytics ID in the menu bar) to remove desktop app events.'
+                              : 'Copy your ID before clearing local data. Clearing it also removes your ID.'}
+                          </>
+                        }
+                      >
+                        <Button
+                          variant="secondary"
+                          onClick={() => {
+                            setPrivacyError('');
+                            const id = account.analyticsId!;
+                            const copy = navigator.clipboard?.writeText(id);
+                            if (!copy) {
+                              setPrivacyError(`Copy is not available here. Your ID is ${id}`);
+                              return;
+                            }
+                            void copy.then(
+                              () => {
+                                if (active.current) setAnalyticsIdCopied(true);
+                              },
+                              (cause) => {
+                                if (active.current)
+                                  setPrivacyError(
+                                    `Could not copy your ID: ${errorMessage(cause)} Your ID is ${id}`,
+                                  );
+                              },
+                            );
+                          }}
+                        >
+                          {analyticsIdCopied ? (
+                            <CheckIcon size="sm" aria-hidden="true" />
+                          ) : (
+                            <CopyIcon size="sm" aria-hidden="true" />
+                          )}
+                          {analyticsIdCopied ? 'Copied' : 'Copy ID'}
+                        </Button>
+                      </SettingRow>
+                    </section>
+                  )}
                   <LocalFilesSettings />
+                  {account.onToolOutputRetention && (
+                    <ToolOutputRetention
+                      days={account.toolOutputRetentionDays ?? 0}
+                      disabled={account.saving}
+                      onSave={account.onToolOutputRetention}
+                    />
+                  )}
                   {desktopRuntimeAvailable() && (
                     <section className="account-region">
                       <SettingRow
                         label="Remove all data"
-                        description="Erase the data on this computer and start setup again."
+                        description="Erase the data on this computer, including your Analytics ID, and start setup again."
                       >
                         <Button
                           variant="destructive"
@@ -498,7 +561,7 @@ export function AccountSettings({
                 </section>
               </div>
             </div>
-            {(changes.length > 0 || error) && (
+            {(footerChanges.length > 0 || error) && (
               <footer className="settings-save-bar">
                 <div>
                   {error ? (
@@ -508,17 +571,18 @@ export function AccountSettings({
                   ) : (
                     <Button
                       variant="ghost"
-                      size="sm"
                       onClick={() => {
                         exitAction.current = null;
+                        setLeaving(false);
                         setReview(true);
                       }}
                     >
-                      {changes.length} unsaved {changes.length === 1 ? 'change' : 'changes'}
+                      {footerChanges.length} unsaved{' '}
+                      {footerChanges.length === 1 ? 'change' : 'changes'}
                     </Button>
                   )}
                 </div>
-                {changes.length > 0 && (
+                {footerChanges.length > 0 && (
                   <div className="settings-save-actions">
                     <Button variant="ghost" disabled={busy} onClick={() => discardAll(false)}>
                       Discard
@@ -537,53 +601,51 @@ export function AccountSettings({
               if (!saving) {
                 setReview(next);
                 if (!next) exitAction.current = null;
+                setLeaving(false);
               }
             }}
           >
             <DialogContent className="settings-review-dialog" initialFocus={reviewTitle}>
               <DialogTitle ref={reviewTitle} tabIndex={-1}>
-                {exitAction.current ? 'Save your changes?' : 'Unsaved changes'}
+                {leaving ? 'Save your changes?' : 'Unsaved changes'}
               </DialogTitle>
               <DialogDescription>
-                {exitAction.current
+                {leaving
                   ? 'Review your edits before leaving Settings.'
                   : 'These changes haven’t been saved.'}
               </DialogDescription>
               <dl className="settings-change-list">
-                {changes.map((change, index) => (
+                {(leaving ? changes : footerChanges).map((change, index) => (
                   <div key={`${change.label}-${index}`}>
                     <dt>{change.label}</dt>
                     <dd>
                       <span>{change.before || 'Not set'}</span>
-                      <ArrowUpRight size={14} aria-hidden="true" />
+                      <ArrowUpRightIcon size="sm" aria-hidden="true" />
                       <strong>{change.after || 'Not set'}</strong>
                     </dd>
                   </div>
                 ))}
               </dl>
               {error && <Notice>{error}</Notice>}
-              <div className="dialog-actions">
+              <DialogActions>
                 <Button
                   variant="ghost"
                   disabled={busy}
                   onClick={() => {
                     setReview(false);
                     exitAction.current = null;
+                    setLeaving(false);
                   }}
                 >
                   Keep editing
                 </Button>
-                <Button
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() => discardAll(Boolean(exitAction.current))}
-                >
+                <Button variant="secondary" disabled={busy} onClick={() => discardAll(leaving)}>
                   Discard
                 </Button>
-                <Button disabled={busy} onClick={() => void saveAll(Boolean(exitAction.current))}>
-                  {saving ? 'Saving…' : exitAction.current ? 'Save and continue' : 'Save changes'}
+                <Button disabled={busy} onClick={() => void saveAll(leaving)}>
+                  {saving ? 'Saving…' : leaving ? 'Save and continue' : 'Save changes'}
                 </Button>
-              </div>
+              </DialogActions>
             </DialogContent>
           </Dialog>
         </DialogContent>

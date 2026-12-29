@@ -69,6 +69,7 @@ import { agentModels } from '../../shared/model-defaults.ts';
 import { lighterEffort, modelPricingSignature, type ModelSelection } from '../../shared/models.ts';
 import { createSandbox, workspaceOutputs } from './sandbox.ts';
 import { untrustedBlock } from '../../shared/untrusted.ts';
+import { attachActionLedger, buildActionLedger } from './action-ledger.ts';
 import { providerToolSchema } from '../../shared/json-schema.ts';
 import { isPublicAddress, publicLookup } from '../agent-browser/network.ts';
 
@@ -816,23 +817,28 @@ export function createPiAgent(options: {
         const room = contextUsed
           ? Math.max(0, model.contextWindow - budget.margin - contextUsed)
           : Infinity;
+        const previewCharacters = Math.floor(budget.toolOutput.previewCharacters / toolCallCount);
         if (
-          Buffer.byteLength(text) <= budget.toolOutput.maxBytes / toolCallCount &&
-          estimateTokens({
-            role: 'toolResult',
-            toolCallId: '',
-            toolName: name,
-            content: result.content,
-            isError: result.isError ?? false,
-            timestamp: 0,
-          }) <=
-            Math.min(budget.toolOutput.maxTokens, room) / toolCallCount
+          (result.content.every((part) => part.type === 'text') &&
+            text.length <= previewCharacters) ||
+          (Buffer.byteLength(text) <= budget.toolOutput.maxBytes / toolCallCount &&
+            estimateTokens({
+              role: 'toolResult',
+              toolCallId: '',
+              toolName: name,
+              content: result.content,
+              isError: result.isError ?? false,
+              timestamp: 0,
+            }) <=
+              Math.min(budget.toolOutput.maxTokens, room) / toolCallCount)
         )
           return result;
         const saved = await output.save(
           result.content,
-          Math.floor(Math.min(budget.toolOutput.previewCharacters, room * 3) / toolCallCount),
+          previewCharacters,
           signal,
+          'outputs',
+          name === 'bash',
         );
         return {
           ...result,
@@ -1196,10 +1202,12 @@ export function createPiAgent(options: {
                     };
                   }
                 }
-              } catch {
-                compactModel = selected;
-                compactStream = session.agent.streamFunction;
-              }
+              } catch {}
+              const ledgerMessages = [
+                ...convertToLlm(preparation.messagesToSummarize),
+                ...convertToLlm(preparation.turnPrefixMessages),
+              ];
+              const actionLedger = buildActionLedger(preparation.previousSummary, ledgerMessages);
               const runCompact = (
                 targetModel: typeof selected,
                 targetStream: typeof compactStream,
@@ -1223,10 +1231,14 @@ export function createPiAgent(options: {
                 } catch (lightError) {
                   if (compactModel === selected || signal.aborted) throw lightError;
                   compactModel = selected;
-                  compactStream = session.agent.streamFunction;
                   result = await runCompact(selected, session.agent.streamFunction);
                 }
-                return { compaction: result };
+                return {
+                  compaction: {
+                    ...result,
+                    summary: attachActionLedger(result.summary, actionLedger),
+                  },
+                };
               } catch (error) {
                 if (signal.aborted) return { cancel: true };
                 const message = error instanceof Error ? error.message : String(error);
@@ -1255,6 +1267,7 @@ export function createPiAgent(options: {
                   ],
                   0,
                   signal,
+                  'recovery',
                 );
                 const request = convertToLlm(preparation.turnPrefixMessages)
                   .filter((message) => message.role === 'user')
@@ -1262,15 +1275,17 @@ export function createPiAgent(options: {
                   .join('\n\n');
                 const owner =
                   request.length > 1000
-                    ? await output.save([{ type: 'text', text: request }], 1000, signal)
+                    ? await output.save([{ type: 'text', text: request }], 1000, signal, 'recovery')
                     : request;
                 return {
                   compaction: {
-                    summary:
+                    summary: attachActionLedger(
                       recoveryContext +
-                      '\n' +
-                      untrustedBlock('saved context', saved) +
-                      (owner ? '\nCurrent request:\n' + owner : ''),
+                        '\n' +
+                        untrustedBlock('saved context', saved) +
+                        (owner ? '\nCurrent request:\n' + owner : ''),
+                      actionLedger,
+                    ),
                     firstKeptEntryId: preparation.firstKeptEntryId,
                     tokensBefore: preparation.tokensBefore,
                   },
