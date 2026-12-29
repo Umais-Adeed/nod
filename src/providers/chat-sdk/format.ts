@@ -222,6 +222,24 @@ function openFence(text: string) {
   return open;
 }
 
+function continuedTable(part: string, next: string, limit: number) {
+  const lines = part.split('\n');
+  const head = lines.findLastIndex(
+    (line, index) =>
+      index > 0 &&
+      lines[index - 1]!.includes('|') &&
+      /^[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)+(?:[ \t]*:?-+:?[ \t]*)?$/.test(line),
+  );
+  const header = lines.slice(head - 1, head + 1).join('\n');
+  return head > 0 &&
+    head < lines.length - 1 &&
+    lines.slice(head + 1).every((line) => line.trim()) &&
+    /^[ \t]*\n?[ \t]*\S/.test(next) &&
+    header.length < limit / 4
+    ? `${header}\n`
+    : '';
+}
+
 export function splitText(text: string, limit: number) {
   const parts: string[] = [];
   let rest = text;
@@ -256,8 +274,10 @@ export function splitText(text: string, limit: number) {
         ? tail.slice(next.length).trimStart()
         : `${fence.line}\n${tail}`;
     } else {
-      parts.push(rest.slice(0, cut).trimEnd());
-      rest = rest.slice(cut).trimStart();
+      const part = rest.slice(0, cut).trimEnd();
+      const next = rest.slice(cut);
+      parts.push(part);
+      rest = continuedTable(part, next, limit) + next.trimStart();
     }
   }
   return rest ? [...parts, rest] : parts;
