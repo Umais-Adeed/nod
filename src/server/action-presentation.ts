@@ -49,7 +49,6 @@ const nodActions: Array<[string, string]> = [
   ['NOD_schedule_create', 'Create a schedule'],
   ['NOD_schedule_', 'Change a schedule'],
   ['NOD_memory_', 'Change memory'],
-  ['NOD_rules', 'Change your rules'],
   ['NOD_', 'Change a Nod setting'],
 ];
 
@@ -490,7 +489,7 @@ const settingNames: Record<string, string> = {
   quietHoursEnabled: 'quiet hours',
   quietStart: 'quiet hours',
   quietEnd: 'quiet hours',
-  proactivePaused: 'preparation',
+  proactivePaused: 'proactive work',
 };
 
 const host = (origin: unknown) => {
