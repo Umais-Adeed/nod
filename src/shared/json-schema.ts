@@ -240,7 +240,12 @@ function draft2020Schema(value: unknown): unknown {
       if (draft2020.Check({ [key]: item })) return [[key, item]];
       if (key === 'items' && Array.isArray(item) && !Object.hasOwn(value, 'prefixItems')) {
         const prefixItems = item.map(draft2020Schema);
-        return draft2020.Check({ prefixItems }) ? [['prefixItems', prefixItems]] : [];
+        return draft2020.Check({ prefixItems })
+          ? [
+              ['prefixItems', prefixItems],
+              ['items', {}],
+            ]
+          : [];
       }
       const repaired =
         maps.has(key) && item && typeof item === 'object' && !Array.isArray(item)
