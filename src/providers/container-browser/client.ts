@@ -31,7 +31,7 @@ const observationSchema = z
   .strict();
 const controls = z
   .array(z.object({ role: z.string().max(100), name: z.string().max(300) }).strict())
-  .max(3);
+  .max(100);
 
 const pageSchema = z
   .object({
@@ -41,7 +41,9 @@ const pageSchema = z
       .string()
       .regex(/^[0-9a-f]{64}$/)
       .optional(),
+    document: z.string().min(1).max(200).optional(),
     controls: controls.optional(),
+    navigates: z.boolean().optional(),
     submits: z
       .union([z.object({ method: z.string(), to: z.string() }).strict(), z.literal('unknown')])
       .optional(),
@@ -59,7 +61,7 @@ export function createBridgeComputer(options: {
   timeoutMs?: number;
   drainTimeoutMs?: number;
   readyTimeoutMs?: number;
-}): Computer & { quiesce(): Promise<boolean> } {
+}): Computer {
   let disposed = false;
   let uncertain = false;
   const uncertainBrowsers = new Set<string>();
@@ -79,7 +81,6 @@ export function createBridgeComputer(options: {
   const reopenNotice =
     'Explicitly reopen the website to start a new page. The previous action may have completed; do not repeat it.';
   type MultiplexEntry = {
-    order: number;
     chunks?: Buffer[];
     received: number;
     onResponse(response: BrowserResponse): void;
@@ -473,7 +474,6 @@ export function createBridgeComputer(options: {
         cancellations.set(cancel, browserId);
         const runInContext = AsyncLocalStorage.snapshot();
         channel.entries.set(request.id, {
-          order,
           chunks: transfer.chunks,
           received: 0,
           onResponse: (response) =>
@@ -785,13 +785,6 @@ export function createBridgeComputer(options: {
   }
 
   return {
-    async quiesce() {
-      const result = await call({ method: 'quiesce' });
-      if (typeof result !== 'boolean')
-        throw new Error('The workspace browser could not pause safely.');
-      if (result) screens.clear();
-      return result;
-    },
     screenStatus: (id) => screens.get(threadIdentity(id))?.value ?? { state: 'unavailable' },
     act: async (id, input, signal) =>
       observationSchema.parse(

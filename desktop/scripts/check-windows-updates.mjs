@@ -17,7 +17,6 @@ import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 import { transformWithEsbuild } from 'vite';
 import { windowsInstallCommand } from '../main/windows-update.mjs';
-import { WINDOWS_POSTGRES_REQUIRED_FILES } from '../runtime/database.mjs';
 import {
   protectWindowsProfile,
   stageWindowsUpdate,
@@ -291,9 +290,6 @@ app.whenReady().then(async () => {
     await writeFile(join(application, 'resources/engine/windows-runtime/manifest.json'), '{}');
     await mkdir(join(application, 'resources/engine/src/shared'), { recursive: true });
     await writeFile(join(application, 'resources/engine/src/shared/app-pages.json'), '{}');
-    await mkdir(join(application, 'resources/engine/postgres/bin'), { recursive: true });
-    for (const file of WINDOWS_POSTGRES_REQUIRED_FILES)
-      await writeFile(join(application, 'resources/engine/postgres/bin', file), '');
     const stage = join(root, `stage-${version}`);
     await mkdir(stage);
     installers[version] = join(stage, 'nod-Setup-x64.exe');
@@ -515,24 +511,6 @@ app.whenReady().then(async () => {
   Object.assign(receipt, {
     passed: true,
     stage: 'completed',
-    versions: ['1.0.0', '1.0.1'],
-    realPowerShell: true,
-    realNsis: true,
-    realElectron: true,
-    installerOpenedApp: true,
-    installDirectoryPicked: true,
-    occupiedInstallDirectoryRefused: true,
-    customInstallDirectoryKeptOnUpdate: true,
-    quitInstallStayedClosed: true,
-    failedInstallPreserved: true,
-    runningAppQuitByInstaller: true,
-    updateStartedByApp: true,
-    retiredFilesRemoved: true,
-    foreignInstallerRefused: true,
-    windowsCatalogInstallerRefused: true,
-    encryptedProfilePreserved: true,
-    encryptedIntegrationIdentityPreserved: true,
-    completedOnboardingPreserved: true,
     files: updated.files,
     keyHash: updated.keyHash,
   });
