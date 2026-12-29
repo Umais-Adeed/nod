@@ -352,7 +352,6 @@ export function BrowserHandoff({
     if (event.target !== event.currentTarget) {
       if (event.target !== keyboard.current) return;
       if (namedKeys.has(event.key)) {
-        if (event.altKey || event.ctrlKey || event.metaKey) return event.preventDefault();
         if (event.key === 'Backspace' && keyboard.current?.value) return;
         forget();
       } else if ((!event.ctrlKey && !event.metaKey) || event.getModifierState('AltGraph')) return;
@@ -380,6 +379,8 @@ export function BrowserHandoff({
           key: `${control ? 'Control+' : ''}${event.shiftKey ? 'Shift+' : ''}${name}`,
         });
       }
+      if (event.target !== event.currentTarget) event.preventDefault();
+      return;
     }
     if (event.altKey) return;
     const letter = event.key.toLowerCase();
