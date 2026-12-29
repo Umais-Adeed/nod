@@ -8,7 +8,8 @@ import type { Message } from '../../shared/contracts';
 import { errorMessage } from '../lib/api';
 import { analyticsForCurrentSession, observeAnalyticsView } from '../lib/analytics';
 import { ChoiceBadge, ChoiceCopy, ChoiceAnswer } from './choice';
-import { PenLine } from './common-icons';
+import { PencilSimpleIcon } from '../ui/common-icons';
+import './answer-choices.css';
 
 export interface AnswerChoicesProps {
   choices: AnswerChoicesValue;
@@ -116,10 +117,6 @@ export function AnswerChoices({
     if (mounted.current) setBusy(false);
   }
 
-  function finish() {
-    void answer(picked, typed);
-  }
-
   async function dismiss() {
     if (!onDismiss || locked || pending.current) return;
     const focused = document.activeElement;
@@ -158,7 +155,6 @@ export function AnswerChoices({
       ref={root}
       className="action-card answer-choices choice-card"
       data-analytics-private
-      data-question-id={question.id}
       aria-labelledby={`${id}-question`}
       aria-busy={busy}
     >
@@ -207,7 +203,7 @@ export function AnswerChoices({
         })}
         <div className="choice-card-row choice-card-input">
           <ChoiceBadge on={Boolean(typed)}>
-            <PenLine size={14} />
+            <PencilSimpleIcon size="sm" />
           </ChoiceBadge>
           <input
             className="answer-choices-write"
@@ -223,7 +219,7 @@ export function AnswerChoices({
             onKeyDown={(event) => {
               if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
               event.preventDefault();
-              finish();
+              void answer(picked, typed);
             }}
           />
         </div>
@@ -249,7 +245,7 @@ export function AnswerChoices({
             type="button"
             className="answer-choices-done choice-card-done"
             aria-disabled={locked || !count}
-            onClick={finish}
+            onClick={() => void answer(picked, typed)}
           >
             Send
           </button>

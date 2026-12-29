@@ -290,7 +290,7 @@ export function createAgentBrowserComputer(options: {
   daemonCommand?: typeof existingDaemonCommand;
   privateNetwork?: boolean;
   onDiagnostic?(event: BrowserDiagnostic): void;
-}): Computer & { canCheckpoint(): boolean } {
+}): Computer {
   const browsers = new Map<string, BrowserState>();
   const targetKey = randomBytes(32);
   let refSequence = 0;
@@ -345,7 +345,6 @@ export function createAgentBrowserComputer(options: {
     Boolean(state.views?.size) ||
     (state.heldAt !== undefined && Date.now() - state.heldAt < holdMs);
   let disposed = false;
-  let activeCalls = 0;
   let allocationQueue: Promise<void> = Promise.resolve();
   const restarting = new Set<BrowserState>();
   async function diagnose<T>(phase: BrowserDiagnostic['phase'], operation: () => Promise<T>) {
@@ -386,16 +385,6 @@ export function createAgentBrowserComputer(options: {
       () => undefined,
     );
     return pending;
-  }
-  function tracked<Args extends unknown[], Result>(operation: (...args: Args) => Promise<Result>) {
-    return async (...args: Args): Promise<Result> => {
-      activeCalls += 1;
-      try {
-        return await operation(...args);
-      } finally {
-        activeCalls -= 1;
-      }
-    };
   }
   function assertNotDiscarded(id: string) {
     threadIdentity(id);
@@ -1101,6 +1090,21 @@ export function createAgentBrowserComputer(options: {
       return `A ${dialog.type} dialog blocks the page: "${dialog.message}". Use accept_dialog {text?} or dismiss_dialog.`;
   }
 
+  async function dialogObservation(
+    state: BrowserState,
+    signal?: AbortSignal,
+  ): Promise<BrowserObservation | undefined> {
+    const dialog = await pendingDialog(state, signal);
+    if (!dialog) return;
+    let url = state.saved.url;
+    try {
+      url = redactBrowserUrl(await dialogPageUrl(state, signal), state.secrets);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    return { text: dialog, url };
+  }
+
   async function currentUrl(state: BrowserState, signal?: AbortSignal): Promise<string> {
     if (await pendingDialog(state, signal)) throw new BrowserActionError('browser_dialog_open');
     const data = await observationCommand(state, { action: 'url' }, { signal });
@@ -1175,8 +1179,8 @@ export function createAgentBrowserComputer(options: {
       const dialog =
         error instanceof BrowserActionError &&
         error.code === 'browser_dialog_open' &&
-        (await pendingDialog(state, signal));
-      if (dialog) return { text: dialog, url: state.saved.url };
+        (await dialogObservation(state, signal));
+      if (dialog) return dialog;
       throw error;
     }
     if (url === 'about:blank')
@@ -1693,8 +1697,8 @@ export function createAgentBrowserComputer(options: {
           const dialog =
             error instanceof BrowserActionError &&
             error.code === 'browser_dialog_open' &&
-            (await pendingDialog(state, signal));
-          if (dialog) return { text: dialog, url: state.saved.url };
+            (await dialogObservation(state, signal));
+          if (dialog) return dialog;
           throw error;
         }
       }
@@ -2014,6 +2018,15 @@ export function createAgentBrowserComputer(options: {
     }
   }
 
+  async function openDocument(state: BrowserState) {
+    const devtools = await inspector(state).catch(() => undefined);
+    try {
+      return await devtools?.document().catch(() => undefined);
+    } finally {
+      devtools?.close();
+    }
+  }
+
   async function markScripted(state: BrowserState) {
     const devtools = await inspector(state).catch(() => undefined);
     try {
@@ -2282,7 +2295,7 @@ export function createAgentBrowserComputer(options: {
     try {
       const resolved = await devtools?.target(target).catch(() => undefined);
       return {
-        controls: (resolved?.controls ?? []).map((control) => ({
+        controls: (resolved?.controls ?? []).slice(0, 100).map((control) => ({
           role: control.role,
           name: redactBrowserText(control.name, state.secrets).slice(0, 300),
         })),
@@ -2309,22 +2322,24 @@ export function createAgentBrowserComputer(options: {
     };
   }
 
-  async function submissionOf(
+  async function effectOf(
     state: BrowserState,
     target: { selector?: string; point?: { x: number; y: number }; focused?: boolean },
     enter: boolean,
+    link: boolean,
   ) {
     const ref = referenceOf(target.selector);
-    if (ref && !state.refs.has(ref)) return undefined;
+    if (ref && !state.refs.has(ref)) return {};
     const devtools = await inspector(state).catch(() => undefined);
     try {
-      const found = devtools
-        ? await (ref ? pointOf(state, ref) : Promise.resolve(target))
-            .then((query) => devtools.submits(query, enter))
-            .catch(() => 'unknown' as const)
-        : ('unknown' as const);
-      if (found === 'unknown' || !found) return found ?? undefined;
-      return { method: found.method, to: found.to };
+      const query = ref ? await pointOf(state, ref).catch(() => undefined) : target;
+      if (!devtools || !query) return { rawSubmits: 'unknown' as const };
+      const submits = await devtools.submits(query, enter).catch(() => 'unknown' as const);
+      const navigates = link && (await devtools.navigates(query).catch(() => false));
+      return {
+        ...(submits ? { rawSubmits: submits } : {}),
+        ...(navigates ? { navigates: true as const } : {}),
+      };
     } finally {
       devtools?.close();
     }
@@ -2345,10 +2360,12 @@ export function createAgentBrowserComputer(options: {
     const enter =
       (step.action === 'press' && isEnterKey(step.key)) ||
       (step.action === 'type' && /[\r\n]/.test(step.text ?? ''));
-    const submits =
-      step.action === 'click' || enter ? await submissionOf(state, target, enter) : undefined;
-    if (step.action !== 'drag')
-      return { controls, sourceIdentity, ...(submits ? { rawSubmits: submits } : {}) };
+    const link = controls[0]?.role === 'link';
+    const effect =
+      step.action === 'click' || enter || (step.action === 'press' && link)
+        ? await effectOf(state, target, enter, link)
+        : {};
+    if (step.action !== 'drag') return { controls, sourceIdentity, ...effect };
     const drop = step.targetSelector
       ? { selector: step.targetSelector }
       : step.points && step.points.length > 1
@@ -2458,10 +2475,13 @@ export function createAgentBrowserComputer(options: {
       );
       if (dialog) return { ...page, dialog: dialog.message.slice(0, 2000), target };
       const submits = details && 'rawSubmits' in details ? details.rawSubmits : undefined;
+      const document = await openDocument(state);
       return {
         ...page,
         target,
+        ...(document ? { document } : {}),
         ...(details?.controls ? { controls: details.controls } : {}),
+        ...(details && 'navigates' in details ? { navigates: true } : {}),
         ...(submits
           ? {
               submits:
@@ -2832,29 +2852,23 @@ export function createAgentBrowserComputer(options: {
   }
 
   return {
-    canCheckpoint: () =>
-      !disposed &&
-      !activeCalls &&
-      [...browsers.values()].every(
-        (state) => !state.busy && !state.closing && !state.injecting && !holding(state),
-      ),
-    act: tracked(browserAction),
-    upload: tracked(upload),
-    download: tracked(download),
-    screenshot: tracked(getScreenshot),
-    control: tracked(control),
+    act: browserAction,
+    upload,
+    download,
+    screenshot: getScreenshot,
+    control,
     typedLogin,
     view,
     screenStatus: (id) => screenStatuses.get(threadIdentity(id)) ?? { state: 'unavailable' },
-    injectCredentials: tracked(injectCredentials),
-    fillCard: tracked(fillCard),
-    cardDestinations: tracked(cardDestinations),
-    checkoutImage: tracked(checkoutImage),
-    currentPage: tracked(currentPage),
-    hold: tracked(hold),
-    close: tracked(closeBrowser),
-    clear: tracked(clear),
-    discard: tracked(discard),
+    injectCredentials,
+    fillCard,
+    cardDestinations,
+    checkoutImage,
+    currentPage,
+    hold,
+    close: closeBrowser,
+    clear,
+    discard,
     dispose: async () => {
       disposed = true;
       const results = await Promise.allSettled([...browsers.keys()].map((id) => closeBrowser(id)));

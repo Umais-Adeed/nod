@@ -52,7 +52,6 @@ export interface ApprovalWork {
 
 export interface ApprovalDescription {
   turn: TurnRef;
-  channel?: string;
   action: string;
   args: Record<string, unknown>;
   details?: Record<string, unknown>;
@@ -134,6 +133,13 @@ type TurnRow = {
   background: boolean;
   channel: string;
 };
+
+const jsonbText = (text: string) => toUSVString(text).replaceAll('\0', '\uFFFD');
+
+const jsonbJson = (value: unknown) =>
+  JSON.stringify(value ?? null).replace(/\\(?:\\|u(?:0000|d[89a-f][0-9a-f]{2}))/g, (escape) =>
+    escape === '\\\\' ? escape : '\uFFFD',
+  );
 
 const notRun = (error: unknown) =>
   Boolean(error && typeof error === 'object' && (error as { notRun?: unknown }).notRun === true);
@@ -358,7 +364,6 @@ export async function createApprovals(
     args: Record<string, unknown>,
     expectedRevision?: number,
     client?: PoolClient,
-    answered?: boolean,
   ) => Promise<void>,
   interpret?: (reply: string, signal?: AbortSignal) => Promise<boolean | undefined>,
   describe?: (
@@ -374,10 +379,8 @@ export async function createApprovals(
 ) {
   const failureReason = (error: unknown) =>
     Array.from(
-      toUSVString(
-        redact(
-          (error instanceof Error ? error.message : String(error)) || 'The action failed.',
-        ).replaceAll('\0', '\uFFFD'),
+      jsonbText(
+        redact((error instanceof Error ? error.message : String(error)) || 'The action failed.'),
       ),
     )
       .slice(0, 4000)
@@ -431,7 +434,7 @@ export async function createApprovals(
           ? chromeRequestArgs
           : [];
     const loose = ignored.length > 0;
-    let details = options.details ? JSON.stringify(options.details) : undefined;
+    let details = options.details ? jsonbJson(options.details) : undefined;
     turn = { ...turn };
     const allowed = options.allowed === true;
     let needsConfirmation = !allowed;
@@ -451,7 +454,9 @@ export async function createApprovals(
       if (options.sourceMessageId && options.sourceMessageId !== current.message_id) {
         steering = (
           await client.query<{ id: string; text: string }>(
-            `SELECT m.id,m.text FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.turn_id=$4
+            `SELECT m.id,m.text FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3
+             AND (m.turn_id=$4 OR EXISTS (SELECT 1 FROM turns q WHERE q.message_id=m.id AND q.owner_id=m.owner_id
+               AND q.thread_id=m.thread_id AND q.parent_turn_id=$4 AND q.source IN ('user','task') AND q.status='succeeded'))
              AND m.role='user' AND m.hidden_at IS NULL AND NOT ${withdrawnSql('m')}`,
             [options.sourceMessageId, ownerId, turn.threadId, turn.turnId],
           )
@@ -697,14 +702,12 @@ export async function createApprovals(
         if (pending)
           return {
             cached: false as const,
-            approval: pending,
             question: pending.question as string,
           };
       }
       return {
         authorMessageId,
         source: current.source,
-        channel: current.channel,
         repeatedScope,
         ...(describing ? { work: await workOf(client, current.task_id, schedule) } : {}),
       };
@@ -774,7 +777,7 @@ export async function createApprovals(
           return { [appConfirmation]: existing.question as string };
         }
         if (options.prepareConfirmation)
-          details = JSON.stringify({
+          details = jsonbJson({
             ...(details ? JSON.parse(details) : {}),
             ...(await options.prepareConfirmation()),
           });
@@ -786,7 +789,6 @@ export async function createApprovals(
           (await describe!(
             {
               turn: { ...turn },
-              ...(replacesInstruction && instructionChange ? { channel: existing.channel } : {}),
               action,
               args: JSON.parse(encoded),
               ...(details || (replacesInstruction && instructionChange)
@@ -851,29 +853,27 @@ export async function createApprovals(
         "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,bot_id) VALUES($1,$2,$3,$4,'assistant',$5,$6)",
         [messageId, ownerId, turn.threadId, turn.turnId, question, botId],
       );
-      const approval = (
-        await client.query(
-          "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,confirmation_message_id,expected_revision,details,title,instruction_change,decline,card_question) VALUES($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10::jsonb,$11,$12::jsonb,$13,$14) RETURNING *",
-          [
-            randomUUID(),
-            ownerId,
-            turn.threadId,
-            turn.turnId,
-            action,
-            snapshot,
-            inspected.authorMessageId,
-            messageId,
-            expectedRevision ?? null,
-            details ?? null,
-            title ?? null,
-            instructionChange ? JSON.stringify(instructionChange) : null,
-            decline ?? null,
-            cardQuestion?.trim() || null,
-          ],
-        )
-      ).rows[0];
+      await client.query(
+        "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,confirmation_message_id,expected_revision,details,title,instruction_change,decline,card_question) VALUES($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10::jsonb,$11,$12::jsonb,$13,$14)",
+        [
+          randomUUID(),
+          ownerId,
+          turn.threadId,
+          turn.turnId,
+          action,
+          snapshot,
+          inspected.authorMessageId,
+          messageId,
+          expectedRevision ?? null,
+          details ?? null,
+          title ?? null,
+          instructionChange ? JSON.stringify(instructionChange) : null,
+          decline ?? null,
+          cardQuestion?.trim() || null,
+        ],
+      );
       options.signal?.throwIfAborted();
-      return { cached: false as const, approval, question, source: inspected.source };
+      return { cached: false as const, question, source: inspected.source };
     };
     const proposal = await transaction(
       async (client) => {
@@ -1070,7 +1070,6 @@ export async function createApprovals(
           selected.args,
           selected.expected_revision ?? undefined,
           client,
-          true,
         );
       })().then(
         () => undefined,
@@ -1139,7 +1138,7 @@ export async function createApprovals(
         })
           .then((result) => ({
             status: 'completed' as const,
-            result: JSON.parse(JSON.stringify(result ?? null)),
+            result: JSON.parse(jsonbJson(result)) as unknown,
           }))
           .catch((error: unknown) => ({
             status: notRun(error) ? ('expired' as const) : ('uncertain' as const),
