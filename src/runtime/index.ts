@@ -2,6 +2,7 @@ import type { FlightSearch } from '../ports/flights.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
 import { appPages } from '../shared/app-links.ts';
+import { isQuietReply } from '../shared/quiet-reply.ts';
 import { splitQuestion } from '../shared/answer-choices.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -38,7 +39,12 @@ import {
 } from '../ports/agent.ts';
 import type { Computer, Workspace, WorkspaceSession } from '../ports/computer.ts';
 import { BrowserActionError } from '../ports/computer.ts';
-import { ScheduledAppReadError } from '../ports/integrations.ts';
+import {
+  integrationResultSucceeded,
+  ScheduledAppReadError,
+  ScheduledEmailError,
+  sendsEmail,
+} from '../ports/integrations.ts';
 import { threadIdentity } from '../ports/thread-identity.ts';
 import {
   compactHistory,
@@ -59,6 +65,7 @@ import {
 } from './prompt.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
 import { shorten } from '../shared/text.ts';
+import { waitingNotices } from '../shared/waiting-notices.ts';
 import { currentUserTime, localResultTimes } from './time-context.ts';
 import { connectedTools, mcpToolNames, nodTools, normalizePresentationInput } from './tools.ts';
 import type { ReplyDelivery, Turn } from './turn.ts';
@@ -72,7 +79,7 @@ const invalidToolCall =
 const browserRunErrorPrefix =
   /^(?:Ran \d+ actions?: [^.]+\. )?(?:Action \d+ \([^)]+\) (?:failed and may have taken effect|was still running and may have taken effect|did not run)\. )?/;
 const repeatedToolFailure =
-  /^(?:This source (?:failed during this check|check has reached its read limit)|Nod could not confirm it was still on the page and control it checked|(?:This connected|The selected) account changed\.|The trust check couldn|The action review model is unavailable|Nod could not write an accurate confirmation|The workspace command did not run|browser_run timed out|The browser wait needs|The workspace browser (?:is unavailable|stopped answering|could not start|could not complete this action)|Nod’s private computer is unavailable|The website did not load successfully|No page is open in the browser|The page did not accept that browser action|The click was not performed because another element covers the target|The click target is not identified|Expected string for |Unknown page method: )/;
+  /^(?:This source (?:failed during this check|check has reached its read limit)|Nod could not confirm it was still on the page and control it checked|(?:This connected|The selected) account changed\.|The trust check couldn|The action review model is unavailable|Nod could not write an accurate confirmation|The workspace command did not run|browser_run timed out|The browser wait needs|The workspace browser (?:is unavailable|stopped answering|could not start|could not complete this action)|Nod’s private computer is unavailable|The website did not load successfully|This action matches no connected app\.|\S+ is not an action the connection service offers|No page is open in the browser|The page did not accept that browser action|The click was not performed because another element covers the target|The click target is not identified|Expected string for |Unknown page method: )/;
 function normalizedToolError(name: string, error: string) {
   return name === 'browser_run' ? error.replace(browserRunErrorPrefix, '') : error;
 }
@@ -112,6 +119,8 @@ export function classifyToolFailure(
     )
   )
     return 'invalid_arguments';
+  if (/^The trust check |Trust could not verify|did not run because its Trust check/.test(text))
+    return 'trust_refused';
   if (
     /^browser_run timed out|timed out\b/i.test(text) &&
     (name !== 'browser_run' || /^browser_run timed out/.test(text))
@@ -135,8 +144,6 @@ export function classifyToolFailure(
   if (/^The page did not accept that browser action/.test(text)) return 'action_rejected';
   if (/^No page is open in the browser/.test(text)) return 'no_page';
   if (/^The browser wait needs/.test(text)) return 'wait_condition';
-  if (/^The trust check |Trust could not verify|did not run because its Trust check/.test(text))
-    return 'trust_refused';
   if (
     /^Nod[’']s private computer is unavailable|^The workspace browser (?:is unavailable|stopped answering|could not start|could not complete)|^Workspace (?:files|file delivery|file upload) (?:are|is) unavailable|^Local files are unavailable|^Discovered connections are unavailable|^The action review model is unavailable/.test(
       text,
@@ -182,9 +189,7 @@ function toolProgress() {
         ? new InvalidToolCallsError(message)
         : new ToolFailureError(message);
     },
-    record(result: AgentToolOutcome) {
-      track(result);
-    },
+    record: track,
     stopped(results: AgentToolOutcome[] = []) {
       for (const result of results) track(result);
       return failed() !== undefined;
@@ -273,7 +278,19 @@ const admissions = new AsyncLocalStorage<{
 }>();
 const nestedCalls = new AsyncLocalStorage<boolean>();
 const browserTools = new Set(['browser', 'browser_run', 'sign_in', 'pay']);
-const confirmationNotice = 'The confirmation question is in chat. Wait for the reply.';
+const confirmationNotice = waitingNotices.confirmation;
+const fallbackTools = new Set([
+  'bash',
+  'browser',
+  'browser_run',
+  'fetch_content',
+  'flights',
+  'get_search_content',
+  'read',
+  'read_source',
+  'source_check',
+  'web_search',
+]);
 const reportingTools = new Set(['ask_user', 'send_message', 'share_file']);
 const reportingTaskActions = new Set(['finish', 'list', 'stop', 'update']);
 const limitActions = new Set(['usage_get', 'limits_update']);
@@ -490,7 +507,16 @@ export function createAgentRuntime(dependencies: {
     let modelFailure: ModelFailure | undefined;
     let modelIncomplete: 'output' | 'context' | undefined;
     let scheduledReadFailure: string | undefined;
+    let appReadFailure: string | undefined;
+    let appSearchFailure: string | undefined;
+    let appReadSucceeded = false;
+    let appActed = false;
+    const appOutages = new Map<string, string>();
+    const failedEmails = new Map<string, { unsent: boolean; reason: string }>();
+    const scheduleBlocked = () =>
+      scheduledReadFailure ?? (appReadSucceeded ? undefined : (appReadFailure ?? appSearchFailure));
     let fallbackSucceeded = false;
+    let actedOutside = false;
     let scheduleCompleted = false;
     const progress = toolProgress();
     let completed = false;
@@ -576,11 +602,10 @@ export function createAgentRuntime(dependencies: {
     let scheduleObserved = false;
     let screened = false;
     const speaks = !context.proactivity && (!context.background || Boolean(context.taskContext));
-    const isQuietScheduleSignal = (value: string) =>
-      /^\s*`?NO_REPLY`?(?!@)(?:\b|$)/i.test(value) ||
-      (value.trim().length <= 200 && /\bNO_REPLY\b(?!@)/i.test(value));
+    const isPlaceholder = (value: string) =>
+      Boolean(context.scheduledRun) && !/[\p{L}\p{N}]/u.test(stripToolMarkup(value));
     const isQuietNudgeReply = (value: string) => {
-      if (isQuietScheduleSignal(value)) return true;
+      if (isQuietReply(value)) return true;
       const trimmed = value.trim();
       return (
         trimmed.length <= 160 &&
@@ -620,6 +645,8 @@ export function createAgentRuntime(dependencies: {
       const visual = presentation ? JSON.stringify(presentation) : '';
       const outcome: ReplyDelivery['presentation'] = presentation ? 'original' : 'none';
       const sameTarget = !replyToMessageId || !lastReplyTo || replyToMessageId === lastReplyTo;
+      if (trimmed && !visual && isPlaceholder(trimmed))
+        return { delivered: false, presentation: outcome, withheld: true };
       if (
         (!trimmed && !visual) ||
         (sameTarget && restates(trimmed, lastReply) && (!visual || visual === lastPresentation))
@@ -633,7 +660,6 @@ export function createAgentRuntime(dependencies: {
       lastReply = trimmed;
       return { delivered: true, presentation: outcome };
     };
-    const reply = deliverReply;
     const answerFirst = (question = false) => {
       if (!owed.length || owedRefused || !speaks) return;
       owedRefused = true;
@@ -671,7 +697,6 @@ export function createAgentRuntime(dependencies: {
       if (reason === 'browser') handoffBrowserId = browserId;
       stopped = true;
       abortSession();
-      return true;
     };
     const confirm = async (result: unknown) => {
       if (!(result && typeof result === 'object' && appConfirmation in result)) return result;
@@ -696,7 +721,7 @@ export function createAgentRuntime(dependencies: {
       }
       pendingReplies = pendingReplies
         .then(async () => {
-          await reply(text, id);
+          await deliverReply(text, id);
         })
         .finally(() => {
           if (!persistedStreams.delete(id)) context.delta('', id, true);
@@ -928,16 +953,17 @@ export function createAgentRuntime(dependencies: {
             name === 'send_message'
               ? (params as { intent?: unknown; scheduleCompleted?: unknown } | null)
               : null;
-          if (
-            reply?.scheduleCompleted &&
-            (!scheduledReadFailure || !fallbackSucceeded || reply.intent !== 'final')
-          )
+          if (reply?.scheduleCompleted && failedEmails.size && !actedOutside)
             throw new Error(
-              'scheduleCompleted is only for a final result after another tool in this run fulfilled the schedule despite a connection service refusal.',
+              'scheduleCompleted was refused: an email in this run failed, and nothing after it could have delivered it. Reading a page, saving a draft or labelling mail does not replace the email. Send the final result without scheduleCompleted and do not say the email was sent.',
             );
-          if (scheduledReadFailure && reply?.intent === 'final' && !reply.scheduleCompleted)
+          if (reply?.scheduleCompleted && (!fallbackSucceeded || reply.intent !== 'final'))
             throw new Error(
-              'A connection service refusal blocked this scheduled run. Send a final result only with scheduleCompleted true after another tool fulfilled the schedule. Otherwise end without a final reply: Nod reports the failure to the owner.',
+              'scheduleCompleted is only for a final result after an app, browser, web or workspace tool in this run fulfilled the schedule despite a failed app read or email.',
+            );
+          if (scheduleBlocked() && reply?.intent === 'final' && !reply.scheduleCompleted)
+            throw new Error(
+              'A failed app read blocked this scheduled run. Send a final result only with scheduleCompleted true after another tool fulfilled the schedule. Otherwise end without a final reply: Nod reports the failure to the owner.',
             );
           const runNested = () => untilAborted(nestedCalls.run(nested, execute), signal);
           const output =
@@ -945,15 +971,15 @@ export function createAgentRuntime(dependencies: {
               ? await context.holdProgress(runNested)
               : await runNested();
           signal.throwIfAborted();
-          if (scheduledReadFailure && name !== 'send_message') fallbackSucceeded = true;
+          if (fallbackTools.has(name) && !(output as AgentToolResult | undefined)?.exitCode)
+            fallbackSucceeded = true;
           if (name === 'computer') learnComputerApps(params, output);
-          if (
-            reply?.intent === 'final' &&
-            (output as ReplyDelivery).delivered &&
-            revision === requestRevision
-          ) {
-            finalDelivered = true;
-            scheduleCompleted = reply.scheduleCompleted === true;
+          if (reply?.intent === 'final' && revision === requestRevision) {
+            if ((output as ReplyDelivery).delivered) {
+              finalDelivered = true;
+              scheduleCompleted = reply.scheduleCompleted === true;
+            } else if ((output as ReplyDelivery).withheld && reply.scheduleCompleted === true)
+              scheduleCompleted = true;
           }
           const taskAction =
             name === 'task' ? (params as { action?: unknown } | null)?.action : undefined;
@@ -964,7 +990,12 @@ export function createAgentRuntime(dependencies: {
             taskAction === 'update'
           )
             taskRecorded = true;
-          if (name === 'send_message' || name === 'create_audio') reported = true;
+          if (
+            (name === 'send_message' && !(output as ReplyDelivery).withheld) ||
+            name === 'create_audio'
+          )
+            reported = true;
+          if (name === 'send_message' && (output as ReplyDelivery).withheld) lastNote = '';
           if (taskAction === 'start' || taskAction === 'reply') {
             if (taskAction === 'reply' || !context.scheduledRun) reported = true;
             taskStartRevision = revision;
@@ -1075,10 +1106,30 @@ export function createAgentRuntime(dependencies: {
             error: failure,
             ...(!signal.aborted ? { failure: classifyToolFailure(name, error, failure) } : {}),
           });
-          if (!signal.aborted && error instanceof ScheduledAppReadError) {
-            scheduledReadFailure ??= failure;
+          if (
+            !signal.aborted &&
+            error instanceof ScheduledAppReadError &&
+            (error.refused || context.scheduledRun)
+          ) {
+            if (error.refused) {
+              scheduledReadFailure = failure;
+              fallbackSucceeded = false;
+              scheduleCompleted = false;
+            } else if ((params as { action?: unknown } | null)?.action === 'SEARCH_TOOLS') {
+              appSearchFailure = failure;
+            } else {
+              appReadFailure ??= failure;
+            }
             throw new Error(
-              `${failure}\nContinue with any available fallback. If you fulfill the schedule another way, use send_message with intent "final" and scheduleCompleted true. Use empty text if no reply is needed. If this refusal still prevents completion, end without a final reply: Nod marks the run failed, tells the owner why, and does not retry it.`,
+              `${failure}\n${error.refused ? 'Continue with any available fallback.' : 'Correct the call or read another source; the run fails if no app read succeeds, or if an app that is down stays unread and the owner gets no message.'} If you fulfill the schedule another way, use send_message with intent "final" and scheduleCompleted true. Use empty text if no reply is needed. If this failure still prevents completion, end without a final reply: Nod marks the run failed, tells the owner why, and does not retry it.`,
+            );
+          }
+          if (!signal.aborted && error instanceof ScheduledEmailError) {
+            fallbackSucceeded = false;
+            actedOutside = false;
+            scheduleCompleted = false;
+            throw new Error(
+              `${failure}\n${error.unsent ? (error.outage ? 'Nod already waited and tried again, so do not send it again now.' : 'Correct the call before you send it again.') : 'Do not send it again.'} Unless this email is sent in this run, Nod marks the run failed and tells the owner why. Tell the owner what you prepared, and do not say the email was sent. If another tool then does what the schedule asks for, use send_message with intent "final" and scheduleCompleted true.`,
             );
           }
           if (
@@ -1372,25 +1423,57 @@ export function createAgentRuntime(dependencies: {
                 requestPayment: (input: unknown) => context.requestPayment!(input, ownerGate()),
               }
             : {}),
-          integration: (
+          integration: async (
             action: string,
             args: Record<string, unknown>,
             callSignal?: AbortSignal,
             admit?: (asks: boolean, read?: boolean) => Promise<void>,
           ) => {
             const gate = admissions.getStore()?.admit;
-            return context.integration(
-              action,
-              args,
-              callSignal,
-              admit
-                ? async (asks: boolean, read?: boolean) => {
-                    await admit(asks, read);
-                    await gate?.(asks, read);
-                  }
-                : gate,
-              nestedCalls.getStore(),
-            );
+            let ranAsRead = false;
+            let reportedReadResult: boolean | undefined;
+            const source = JSON.stringify([action, args.connectionId, args.tool]);
+            const email = JSON.stringify(args);
+            const result = await context
+              .integration(
+                action,
+                args,
+                callSignal,
+                async (asks: boolean, read?: boolean) => {
+                  if (read && !asks && action !== 'SEARCH_TOOLS') ranAsRead = true;
+                  await admit?.(asks, read);
+                  await gate?.(asks, read);
+                },
+                nestedCalls.getStore(),
+                (succeeded: boolean) => {
+                  reportedReadResult = succeeded;
+                },
+              )
+              .catch((error: unknown) => {
+                if (error instanceof ScheduledAppReadError && error.outage)
+                  appOutages.set(source, (dependencies.redactError ?? String)(error.message));
+                if (error instanceof ScheduledEmailError)
+                  failedEmails.set(email, {
+                    unsent: error.unsent,
+                    reason: (dependencies.redactError ?? String)(error.message),
+                  });
+                throw error;
+              });
+            if (reportedReadResult ?? integrationResultSucceeded(action, result)) {
+              appOutages.delete(source);
+              if (sendsEmail(action)) failedEmails.delete(email);
+              if (action === 'SEARCH_TOOLS') appSearchFailure = undefined;
+              else {
+                fallbackSucceeded = true;
+                if (ranAsRead) appReadSucceeded = true;
+                else {
+                  appActed = true;
+                  if (sendsEmail(action) || !/^(?:GMAIL|OUTLOOK)_/.test(action))
+                    actedOutside = true;
+                }
+              }
+            }
+            return result;
           },
           manage: async (action: string, args: Record<string, unknown>) => {
             const result = await context.manage(action, args, admissions.getStore()?.admit);
@@ -1402,7 +1485,16 @@ export function createAgentRuntime(dependencies: {
           },
           ...(context.browserStep
             ? {
-                browserStep: (request: BrowserStep) => context.browserStep!(request, ownerGate()),
+                browserStep: async (request: BrowserStep) => {
+                  const step = await context.browserStep!(request, ownerGate());
+                  if (typeof step !== 'object' || !('record' in step)) return step;
+                  return {
+                    record: async () => {
+                      await step.record();
+                      actedOutside = true;
+                    },
+                  };
+                },
               }
             : {}),
         },
@@ -1416,7 +1508,7 @@ export function createAgentRuntime(dependencies: {
           partial?: boolean,
         ) => {
           const chat = !context.taskContext && !handoff;
-          const delivery = await reply(text, id, replyToMessageId, presentation, handoff);
+          const delivery = await deliverReply(text, id, replyToMessageId, presentation, handoff);
           if (delivery.delivered && chat && !partial) {
             spoke = true;
           }
@@ -2019,6 +2111,9 @@ export function createAgentRuntime(dependencies: {
         audio ? undefined : (observer?.stable ?? scheduled?.stable),
       );
       await settlePrompt();
+      let silentSchedule = false;
+      let nudgeFailure: string | undefined;
+      let nudgeError: unknown;
       if (
         context.scheduledRun &&
         !context.proactivity &&
@@ -2028,15 +2123,16 @@ export function createAgentRuntime(dependencies: {
         !reported &&
         !scheduleObserved
       ) {
-        const undelivered = finalText;
-        if (undelivered && !isQuietScheduleSignal(undelivered)) {
+        const undelivered = stripToolMarkup(finalText);
+        const quietEnding = Boolean(undelivered) && isQuietReply(undelivered);
+        if (!quietEnding && (undelivered || (!taskRecorded && !scheduleBlocked()))) {
           finalText = '';
           answered = false;
           let nudgeSucceeded = false;
           try {
             await session!.prompt(
               instruct(
-                'You ended this scheduled run with plain text instead of calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—reply with NO_REPLY and call no tools.',
+                'You ended this scheduled run without calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—record the observation with nod schedule_record_observation if the schedule asks for one, then reply with NO_REPLY. If recording it shows a change the owner asked to hear about, call send_message with that change instead. Do not repeat any action you already took in this run.',
               ),
               [],
               undefined,
@@ -2046,16 +2142,27 @@ export function createAgentRuntime(dependencies: {
             nudgeSucceeded = true;
           } catch (error) {
             if (stopped || signal.aborted) throw error;
+            nudgeError = error;
+            nudgeFailure = (dependencies.redactError ?? String)(
+              error instanceof Error ? error.message : String(error),
+            ).slice(0, 1000);
             modelError = undefined;
+            modelFailure = undefined;
             modelIncomplete = undefined;
             contextExhausted = false;
           }
-          if (status === 'succeeded' && !stopped && !reported && !scheduleObserved) {
-            if (!nudgeSucceeded) await deliverReply(undelivered);
-            else {
-              const retryText = finalText;
-              if (retryText && !isQuietNudgeReply(retryText)) await deliverReply(retryText);
-            }
+          if (
+            status === 'succeeded' &&
+            !stopped &&
+            !reported &&
+            !scheduleObserved &&
+            !scheduleBlocked()
+          ) {
+            const retryText = nudgeSucceeded ? stripToolMarkup(finalText) : '';
+            const text = (retryText && !isPlaceholder(retryText) ? retryText : '') || undelivered;
+            const declined = nudgeSucceeded && text && isQuietNudgeReply(text);
+            if (!declined && !(text && (await deliverReply(text)).delivered) && !lastReply)
+              silentSchedule = !taskRecorded;
           }
         }
       }
@@ -2097,23 +2204,62 @@ export function createAgentRuntime(dependencies: {
       )
         await deliverReply(lastNote);
       const result =
-        context.taskContext && finalText && !finalDelivered && finalText !== lastReply
+        context.taskContext &&
+        finalText &&
+        !finalDelivered &&
+        finalText !== lastReply &&
+        !isPlaceholder(finalText)
           ? finalText
           : undefined;
       const spokenReply = result || lastReply;
       const answer =
         context.taskContext && status === 'succeeded'
           ? finalDelivered
-            ? lastReply || context.taskContext.title
+            ? lastReply
             : finalText
           : '';
       waitingForUser = status !== 'succeeded';
       completed = true;
-      if (status === 'succeeded' && scheduledReadFailure && !scheduleCompleted)
-        return { status: 'failed', error: scheduledReadFailure };
-      if (!compactedDuringTurn) preparedMemory?.commit();
+      const unread =
+        context.scheduledRun &&
+        !context.proactivity &&
+        !spokenReply &&
+        !lastPresentation &&
+        !reported &&
+        !taskRecorded &&
+        !appActed
+          ? appOutages.values().next().value
+          : undefined;
+      const emailReasons = [...failedEmails.values()]
+        .sort((a, b) => Number(a.unsent) - Number(b.unsent))
+        .map((email) => email.reason);
+      const blocked = [...new Set([...emailReasons, scheduleBlocked() ?? unread])]
+        .filter(Boolean)
+        .join('\n');
+      if (status === 'succeeded' && blocked && !scheduleCompleted)
+        return {
+          status: 'failed',
+          error: blocked,
+          failure: scheduledReadFailure ? 'connection_service' : 'unknown',
+        };
+      if (status === 'succeeded' && silentSchedule)
+        return {
+          status: 'failed',
+          error: nudgeFailure
+            ? `This run finished without sending a message: the model ended without one, and asking it again failed: ${nudgeFailure}`
+            : 'This run finished without sending a message: the model ended without one, even after Nod asked it again.',
+          failure: 'no_message',
+          ...(nudgeError !== undefined ? { cause: nudgeError } : {}),
+        };
+      if (compactedDuringTurn) forgetSentMemory(sessionId, sentMemory);
+      else preparedMemory?.commit();
       return {
         status,
+        ...(status === 'succeeded' && blocked
+          ? {
+              error: `Nod says it finished another way after this failed: ${blocked.slice(0, 2000)}`,
+            }
+          : {}),
         ...(result ? { result } : {}),
         ...(spokenReply ? { spokenReply } : {}),
         ...(answer ? { completed: answer } : {}),

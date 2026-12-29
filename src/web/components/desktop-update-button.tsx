@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Tooltip } from '@base-ui/react/tooltip';
-import { ArrowUp } from './core-icons';
+import { ArrowUpIcon } from '../ui/core-icons';
 import {
   type DesktopUpdateStatus,
   desktopUpdateStatus,
   restartDesktopUpdate,
   subscribeDesktopUpdateStatus,
 } from '../lib/desktop';
+import './desktop-update-button.css';
 
 type Failed = { key: string; message: string };
 
@@ -140,17 +141,11 @@ export function DesktopUpdateButton({ rail = false }: { rail?: boolean }) {
           />
         }
       >
-        <ArrowUp size={15} aria-hidden="true" />
+        <ArrowUpIcon size="nav" aria-hidden="true" />
         <span>{label}</span>
       </Tooltip.Trigger>
       <Tooltip.Portal>
-        <Tooltip.Positioner
-          className="desktop-update-card-positioner"
-          side="right"
-          align="end"
-          sideOffset={10}
-          collisionPadding={12}
-        >
+        <Tooltip.Positioner side="right" align="end" sideOffset={10} collisionPadding={12}>
           <Tooltip.Popup
             className="desktop-update-card"
             role="region"
