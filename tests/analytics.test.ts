@@ -12,6 +12,8 @@ import { build } from 'esbuild';
 import { sourceAnalyticsVersion } from '../scripts/source-version.ts';
 import { runProcess } from '../src/providers/process.ts';
 import { createN8nOnboardingEmail } from '../src/providers/n8n/onboarding-email.ts';
+import { createPostHogAnalytics } from '../src/providers/posthog/analytics.ts';
+import { withFailureLog } from '../src/ports/failure-log.ts';
 import {
   analyticsModel,
   createAnalytics,
@@ -27,7 +29,7 @@ import { BrowserActionError } from '../src/ports/computer.ts';
 import { captureConnectionInventory } from '../src/server/analytics-connections.ts';
 import { createLedger } from '../src/server/ledger.ts';
 import type { AgentEvent } from '../src/ports/agent.ts';
-import { fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
+import { componentProcess, fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
 import type { ProductAnalytics } from '../src/ports/analytics.ts';
 import {
   profileJobs,
@@ -220,10 +222,89 @@ test('onboarding email delivery sends consent and fixed answers without typed an
       url: 'http://internal.example.test/webhook/nod/onboarding-updates',
     }),
   );
+
+  const logged: Array<{ event: string; error: unknown; context?: Record<string, unknown> }> = [];
+  const privateCanary = 'private-canary@example.test';
+  const privateDistinctId = 'local:PRIVATE_DISTINCT_CANARY';
+  await withFailureLog(
+    (event, error, context) => {
+      logged.push({ event, error, context });
+    },
+    async () => {
+      const notFound = createN8nOnboardingEmail({
+        url: 'https://internal.example.test/webhook/nod/onboarding-updates',
+        request: async () =>
+          Response.json({ code: 404, message: `secret ${privateCanary}` }, { status: 404 }),
+      });
+      assert.equal(await notFound.submit({ email: privateCanary }, signal), false);
+      const networkError = createN8nOnboardingEmail({
+        url: 'https://internal.example.test/webhook/nod/onboarding-updates',
+        request: async () => {
+          throw Object.assign(new TypeError(`fetch failed for ${privateCanary}`), {
+            cause: { code: 'ENOTFOUND' },
+          });
+        },
+      });
+      assert.equal(await networkError.submit({ email: privateCanary }, signal), false);
+
+      const originalFetch = globalThis.fetch;
+      const posthog = createPostHogAnalytics();
+      try {
+        globalThis.fetch = async () => new Response(privateCanary, { status: 503 });
+        assert.equal(
+          await posthog.setPersonProperties!(
+            { distinctId: privateDistinctId, properties: { email: privateCanary } },
+            signal,
+          ),
+          false,
+        );
+        globalThis.fetch = async () => {
+          throw Object.assign(new TypeError(`blocked ${privateDistinctId}`), {
+            cause: { code: 'ECONNREFUSED' },
+          });
+        };
+        assert.equal(
+          await posthog.setPersonProperties!(
+            { distinctId: privateDistinctId, properties: { email: privateCanary } },
+            signal,
+          ),
+          false,
+        );
+      } finally {
+        globalThis.fetch = originalFetch;
+        await posthog.shutdown();
+      }
+    },
+  );
+  assert.deepEqual(logged, [
+    {
+      event: 'onboarding_email_failed',
+      error: { name: 'HttpStatusError', status: 404 },
+      context: { reason: 'http_status', status: 404 },
+    },
+    {
+      event: 'onboarding_email_failed',
+      error: { name: 'TypeError', code: 'ENOTFOUND' },
+      context: { reason: 'network', code: 'ENOTFOUND' },
+    },
+    {
+      event: 'analytics_person_properties_failed',
+      error: { name: 'HttpStatusError', status: 503 },
+      context: { reason: 'http_status', status: 503 },
+    },
+    {
+      event: 'analytics_person_properties_failed',
+      error: { name: 'TypeError', code: 'ECONNREFUSED' },
+      context: { reason: 'network', code: 'ECONNREFUSED' },
+    },
+  ]);
+  const serialized = JSON.stringify(logged);
+  assert.equal(serialized.includes(privateCanary), false);
+  assert.equal(serialized.includes(privateDistinctId), false);
 });
 
 test('usage sharing captures bounded events without recording screens or reviving old consent', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+  const result = await runProcess(process.execPath, componentProcess, {
     timeoutMs: 30_000,
     input: String.raw`
 import assert from 'node:assert/strict';
@@ -290,11 +371,6 @@ const sleepNotice=client.capture('sleep_notice_answered',{choice:'turn_on',setti
 check('SL-bounded',sleepNotice?.properties.choice==='turn_on'&&sleepNotice.properties.settings==='off'&&!JSON.stringify(sleepNotice).includes('PRIVATE_'));
 check('SL-viewed',client.capture('sleep_notice_viewed',{settings:'unknown',schedule:'PRIVATE_SCHEDULE_CANARY'})?.properties.settings==='unknown'&&client.capture('sleep_notice_viewed',{settings:'PRIVATE_SETTINGS_CANARY'})===null);
 check('SL-unknown',client.capture('sleep_notice_answered',{choice:'PRIVATE_CHOICE_CANARY',settings:'on'})===null&&client.capture('sleep_notice_answered',{choice:'ok',settings:'PRIVATE_SETTINGS_CANARY'})===null);
-const teamBotsClick=client.capture('team_bots_notify_clicked',{location:'sidebar',email:'PRIVATE_EMAIL_CANARY',owner:'PRIVATE_OWNER_CANARY'});
-check('TB-clicked',teamBotsClick?.properties.location==='sidebar'&&!JSON.stringify(teamBotsClick).includes('PRIVATE_'));
-check('TB-viewed',client.capture('team_bots_card_viewed',{location:'sidebar_popover',email:'PRIVATE_EMAIL_CANARY'})?.properties.location==='sidebar_popover'&&client.capture('team_bots_card_viewed',{location:'PRIVATE_LOCATION_CANARY'})===null);
-check('TB-dismissed',client.capture('team_bots_card_dismissed',{location:'mobile_menu',email:'PRIVATE_EMAIL_CANARY'})?.properties.location==='mobile_menu'&&client.capture('team_bots_card_dismissed',{location:'PRIVATE_LOCATION_CANARY'})===null);
-check('TB-unknown',client.capture('team_bots_notify_clicked',{location:'PRIVATE_LOCATION_CANARY'})===null);
 const modelSelected=client.capture('model_selected',{provider:'anthropic',entry:'onboarding',recommended:false,source:'alternative',reason:'PRIVATE_REASON_CANARY'});
 const modelSelectedInvalidSource=client.capture('model_selected',{provider:'anthropic',entry:'onboarding',recommended:false,source:'PRIVATE_SOURCE_CANARY'});
 check('MS-source',modelSelected?.properties.source==='alternative'&&modelSelectedInvalidSource?.properties.source===undefined&&!JSON.stringify(modelSelected).includes('PRIVATE_'));
@@ -343,7 +419,7 @@ assert.ok(checks.every(check=>check.pass),checks.filter(check=>!check.pass).map(
 });
 
 test('desktop first-open capture follows consent changes while its bridge is pending', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+  const result = await runProcess(process.execPath, componentProcess, {
     timeoutMs: 30_000,
     input: String.raw`
 import assert from 'node:assert/strict';
@@ -670,7 +746,7 @@ test('onboarding answers and updates email update one profile only while usage s
 });
 
 test('onboarding answers and consented contact stay queryable by separate installation identities', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+  const result = await runProcess(process.execPath, componentProcess, {
     timeoutMs: 30_000,
     input: String.raw`
 import assert from 'node:assert/strict';
@@ -1430,14 +1506,10 @@ test('accepted owner messages do not inherit an unrelated run context', async ()
           owner_requested: true,
         },
       });
-      analytics.capture(
-        owner,
-        {
-          event: 'owner_message_accepted',
-          properties: { channel: 'telegram' },
-        },
-        { runId: randomUUID() },
-      );
+      analytics.capture(owner, {
+        event: 'owner_message_accepted',
+        properties: { channel: 'telegram' },
+      });
     });
     assert.equal(captured.length, 2);
     assert.ok(captured[0]!.properties.run_id);

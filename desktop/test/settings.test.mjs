@@ -26,7 +26,7 @@ import { execFile } from 'node:child_process';
 import { createServer as createHttpsServer } from 'node:https';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { promisify } from 'node:util';
@@ -775,7 +775,6 @@ async function runningDesktop(
               wasOpenedAtLogin: false,
             }
           : {
-              launchItems: [],
               executableWillLaunchAtLogin: login.executableWillLaunchAtLogin,
               openAtLogin,
               wasOpenedAtLogin: false,
@@ -862,7 +861,6 @@ async function runningDesktop(
     randomUUID,
     randomBytes,
     createServer,
-    AbortController,
     AbortSignal,
     Date: Object.assign(class extends Date {}, { now }),
     setTimeout: (callback, delay, ...args) => {
@@ -914,7 +912,6 @@ async function runningDesktop(
         extensionVersion: null,
         profileName: null,
         activeTab: null,
-        installUrl: null,
       }),
       request: async () => ({}),
       close: async () => {},
@@ -1097,16 +1094,6 @@ async function runningDesktop(
         return Promise.resolve(typeof loaded === 'function' ? loaded() : loaded).then(async () => {
           this.loading = false;
           this.webContents.emit('did-finish-load');
-          if (readyRenderers && !this.isDestroyed()) await rendererReady(this);
-        });
-      }
-      loadFile(path, options) {
-        this.path = path;
-        this.query = options?.query;
-        this.webContents.mainFrame = { url: pathToFileURL(path).href };
-        return Promise.resolve(
-          typeof nativePageLoaded === 'function' ? nativePageLoaded() : nativePageLoaded,
-        ).then(async () => {
           if (readyRenderers && !this.isDestroyed()) await rendererReady(this);
         });
       }
@@ -1906,21 +1893,6 @@ test('native first open waits for consent on disabled and returning profiles', a
         await f.launch();
         await f.prepare();
         assert.equal(f.nativeAnalytics.length, 0);
-        if (scenario.name === 'returning profile') {
-          f.showEngine();
-          const engine = f.windows.find((window) => window.url?.startsWith('http://'));
-          assert.ok(engine);
-          const engineEvent = {
-            sender: engine.webContents,
-            senderFrame: engine.webContents.mainFrame,
-          };
-          const take = f.handlers.get('nod:analytics:opening');
-          assert.equal(await take(engineEvent, false, null), null);
-          const enabledAt = Date.now();
-          const opening = await take(engineEvent, true, 'local:' + randomUUID());
-          assert.equal(opening.entry, 'app_ui');
-          assert.ok(opening.openedAt >= enabledAt);
-        }
       } finally {
         await f.close();
       }
@@ -4990,6 +4962,29 @@ test('Telegram pairing opens the native app with the exact nonce and falls back 
   await assert.rejects(invoke(native), /unavailable/);
 });
 
+test('only the privacy address opens as an email link', async (t) => {
+  const f = await runningDesktop(t, () => assert.fail('No engine request is needed.'), {
+    openExternal: async () => {},
+  });
+  f.showEngine();
+  const contents = f.windows.at(-1).webContents;
+  const follow = async (url) => {
+    let prevented = false;
+    contents.emit('will-navigate', { preventDefault: () => (prevented = true) }, url);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(prevented, true);
+  };
+  await follow('mailto:privacy@n8n.io');
+  assert.deepEqual(f.externalURLs, ['mailto:privacy@n8n.io']);
+  for (const url of [
+    'mailto:sam@example.test',
+    'mailto:privacy@n8n.io?bcc=sam@example.test',
+    'mailto:privacy@n8n.io,sam@example.test',
+  ])
+    await follow(url);
+  assert.deepEqual(f.externalURLs, ['mailto:privacy@n8n.io']);
+});
+
 test('native settings reject foreign windows, subframes, AI credentials, and web onboarding writes', async (t) => {
   const f = await runningDesktop(
     t,
@@ -5064,7 +5059,7 @@ test('native settings reject foreign windows, subframes, AI credentials, and web
   await invoke('nod:external', event, 'https://example.test/');
   assert.deepEqual(f.externalURLs, ['https://example.test/']);
   window.loading = false;
-  await invoke('nod:settings:open', event, 'models');
+  f.showSettings('models');
   assert.ok(
     window.sent.some(([channel, value]) => channel === 'nod:settings:focus' && value === 'models'),
   );
@@ -5086,7 +5081,6 @@ test('native settings reject foreign windows, subframes, AI credentials, and web
   for (const [channel, value] of [
     ['nod:preferences:theme', 'dark'],
     ['nod:external', 'https://example.test/'],
-    ['nod:settings:open', 'models'],
   ])
     await assert.rejects(invoke(channel, setupEvent, value), /This action is unavailable/);
   f.status().runtime = { phase: 'error', needsWsl: true };
@@ -8122,7 +8116,7 @@ test('engine preload exposes no credential reveal and withholds privileged IPC e
   const value = { theme: 'dark', resolvedTheme: 'dark', notifications: true, launchAtLogin: false };
   listeners.get('nod:preferences')({ sender: 'privileged-synthetic-ipc' }, value);
   assert.deepEqual(received, [value]);
-  bridge.onStatus((...values) => {
+  bridge.localRuntime.subscribeStatus((...values) => {
     received = values;
   });
   const status = { phase: 'preparing', runtime: { phase: 'starting' } };
@@ -8156,7 +8150,6 @@ async function chatReadFixture(t) {
     ownerId: identity.ownerId,
     threadId: randomUUID(),
     store: createChatReadCursorStore(path, options),
-    reopen: () => createChatReadCursorStore(path, options),
   };
 }
 
@@ -8189,8 +8182,6 @@ async function preferencesFixture(t) {
   const path = join(directory, 'profile', 'preferences.json');
   const state = {
     online: false,
-    fail: false,
-    malformed: false,
     calls: [],
     server: {
       notificationRule: 'synthetic-notification-rule',
@@ -8208,11 +8199,9 @@ async function preferencesFixture(t) {
       assert.equal(route, '/api/preferences');
       assert.equal(input.redirect, 'error');
       state.calls.push({ method: input.method, body: input.body });
-      if (state.fail) return new Response('synthetic-private-failure', { status: 500 });
       if (input.method === 'PATCH') {
         assert.equal(input.headers['content-type'], 'application/json');
         state.server = { ...state.server, ...JSON.parse(input.body) };
-        if (state.malformed) return Response.json({ quietStart: '23:00' });
       } else assert.equal(input.method, 'GET');
       return Response.json(state.server);
     },
@@ -11317,6 +11306,7 @@ test('the update notice shows failure recovery and keeps newer status after a la
     globalName: 'updateNotice',
     write: false,
     jsx: 'automatic',
+    loader: { '.css': 'empty' },
   });
   const page = new JSDOM('<!doctype html><div id="root"></div>', {
     url: 'https://app.example.invalid',
@@ -11863,17 +11853,18 @@ process.stdout.write(JSON.stringify(answer));
     platform: 'darwin',
     ...options,
   });
+  const allCalls = async () =>
+    (await readFile(log, 'utf8').catch(() => ''))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line).args.join(' '));
   return {
     helper,
     presence,
     events,
     clipboard: () => clipboard,
-    calls: async () =>
-      (await readFile(log, 'utf8').catch(() => ''))
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line).args.join(' '))
-        .filter((call) => !call.startsWith('list-windows')),
+    calls: async () => (await allCalls()).filter((call) => !call.startsWith('list-windows')),
+    windowCalls: async () => (await allCalls()).filter((call) => call.startsWith('list-windows')),
   };
 }
 
@@ -13126,8 +13117,9 @@ test('computer use reports macOS permissions and bounded details on window inven
     (error) => {
       assert.match(
         error.message,
-        /^TIMEOUT: Global application window inventory did not stabilize before deadline /,
+        /^TIMEOUT: Global application window inventory did not stabilize/,
       );
+      assert.match(error.message, /Grant Screen Recording/);
       assert.match(error.message, /permissions: accessibility=granted, screen_recording=denied/);
       assert.match(
         error.message,
@@ -13147,7 +13139,7 @@ test('computer use reports macOS permissions and bounded details on window inven
     (error) => {
       assert.match(
         error.message,
-        /^TIMEOUT: Global application window inventory did not stabilize before deadline /,
+        /^TIMEOUT: Global application window inventory did not stabilize/,
       );
       assert.match(
         error.message,
@@ -13289,6 +13281,84 @@ test('computer use fails fast on macOS screenshot when Screen Recording is denie
       return true;
     },
   );
+});
+
+test('computer use gives a macOS single-window lookup the full read deadline and retries a screenshot once on an unstable window inventory', async (t) => {
+  const unstable = {
+    ok: false,
+    error: {
+      code: 'TIMEOUT',
+      message: 'Global application window inventory did not stabilize before deadline',
+      details: { kind: 'global_window_inventory_unstable', attempts: 0 },
+    },
+  };
+  const granted = {
+    ok: true,
+    data: {
+      permissions: {
+        accessibility: { state: 'granted' },
+        screen_recording: { state: 'granted' },
+      },
+      supported_surfaces: ['window', 'menubar'],
+    },
+  };
+  const preview = { op: 'screenshot', app: 'Preview', window: 'w-1', noSecureFocus: true };
+
+  const listed = await fakeDesktop(t, {
+    status: granted,
+    'list-windows': [{ ok: true, data: [{ id: 'w-1', pid: 7, title: 'Report.pdf' }] }],
+  });
+  await listed.helper.request({ op: 'windows', app: 'Preview', pid: 7 });
+  await listed.helper.request({ op: 'windows', app: 'Preview', pid: 7, read: true });
+  await listed.helper.request({ op: 'inspect', app: 'Preview', window: 'w-1', focus: true });
+  assert.deepEqual(
+    (await listed.windowCalls()).filter((call) => call.startsWith('list-windows --app')),
+    [
+      'list-windows --app Preview',
+      'list-windows --app Preview --timeout-ms 25000',
+      'list-windows --app Preview --timeout-ms 25000',
+    ],
+  );
+
+  const recovers = await fakeDesktop(t, {
+    status: granted,
+    screenshot: [unstable, { ok: true, data: {} }],
+  });
+  const captured = await recovers.helper.request(preview);
+  assert.equal(captured.image, Buffer.from('png').toString('base64'));
+  assert.deepEqual(
+    (await recovers.calls())
+      .filter((call) => call.startsWith('screenshot') || call.includes('--state focused'))
+      .map((call) => call.split(' ')[0]),
+    ['find', 'screenshot', 'find', 'screenshot'],
+  );
+
+  const secured = await fakeDesktop(t, {
+    status: granted,
+    screenshot: unstable,
+    'find --app Preview --window-id w-1 --state focused': [
+      { ok: true, data: { matches: [] } },
+      { ok: true, data: { matches: [{ role: 'textfield', states: ['secure', 'focused'] }] } },
+    ],
+  });
+  await assert.rejects(secured.helper.request(preview), /POLICY_DENIED/);
+  assert.equal((await secured.calls()).filter((call) => call.startsWith('screenshot')).length, 1);
+
+  const stays = await fakeDesktop(t, { status: granted, screenshot: unstable });
+  await assert.rejects(stays.helper.request(preview), (error) => {
+    assert.match(error.message, /^TIMEOUT: Global application window inventory did not stabilize/);
+    assert.match(error.message, /, twice/);
+    assert.match(error.message, /details: attempts=0/);
+    return true;
+  });
+  assert.equal((await stays.calls()).filter((call) => call.startsWith('screenshot')).length, 2);
+
+  const other = await fakeDesktop(t, {
+    status: granted,
+    screenshot: refused('WINDOW_NOT_FOUND', "Window 'w-1' was not found"),
+  });
+  await assert.rejects(other.helper.request(preview), /WINDOW_NOT_FOUND/);
+  assert.equal((await other.calls()).filter((call) => call.startsWith('screenshot')).length, 1);
 });
 
 test('computer use resolves macOS bundle_id for main executable only and handles pid reuse', async (t) => {
