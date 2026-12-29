@@ -1,9 +1,10 @@
 import { useContext } from 'react';
 import { ChatBot, ChatBots, focusMessage } from '../lib/bots';
 import { BotAvatar } from './bot-avatar';
-import { ArrowDown } from 'lucide-react';
+import { ArrowDownIcon } from '../ui/common-icons';
 import { parseClayAvatar } from '../../shared/clay-avatar';
 import type { Task } from '../../shared/contracts';
+import './task-stack.css';
 
 const started = (task: Task) => task.status === 'queued' || task.status === 'working';
 
@@ -50,7 +51,9 @@ export function TaskChip({
   const action =
     delegated && task.status !== 'done'
       ? task.status === 'needs_you'
-        ? 'Open'
+        ? task.browserHandoff
+          ? 'Open'
+          : 'Reply'
         : 'Details'
       : inStack
         ? task.status === 'needs_you'
@@ -59,8 +62,6 @@ export function TaskChip({
         : task.status === 'done' && doneTarget
           ? 'See answer'
           : null;
-  const link = (taskId: string | null) =>
-    window.dispatchEvent(new CustomEvent('nod:hover-task', { detail: { taskId } }));
   const content = (
     <>
       {delegated && assigned && (
@@ -76,7 +77,7 @@ export function TaskChip({
       {action && (
         <span className="task-chip-action">
           {action}
-          <ArrowDown size={14} aria-hidden="true" />
+          <ArrowDownIcon size="sm" aria-hidden="true" />
         </span>
       )}
     </>
@@ -102,14 +103,15 @@ export function TaskChip({
       type="button"
       {...chip}
       aria-label={`${action}: ${delegated ? `${delegated.name} · ` : ''}${task.title}`}
-      onPointerEnter={() => inStack && link(task.id)}
-      onPointerLeave={() => link(null)}
-      onFocus={() => inStack && link(task.id)}
-      onBlur={() => link(null)}
       onClick={() => {
-        link(null);
-        if (delegated && assigned && task.status === 'needs_you' && task.questionMessageId)
-          return focusMessage(task.questionMessageId, assigned.id);
+        if (delegated && assigned && task.status === 'needs_you' && task.questionMessageId) {
+          if (task.browserHandoff) return focusMessage(task.questionMessageId, assigned.id);
+          const opened = !window.dispatchEvent(
+            new CustomEvent('nod:open-task', { detail: { taskId: task.id }, cancelable: true }),
+          );
+          if (!opened) focusMessage(task.questionMessageId, assigned.id);
+          return;
+        }
         if (inStack || (delegated && task.status !== 'done')) {
           window.dispatchEvent(
             new CustomEvent('nod:open-task', { detail: { taskId: task.id }, cancelable: true }),
