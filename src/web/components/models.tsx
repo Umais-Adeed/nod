@@ -36,7 +36,7 @@ import type {
 } from '../../shared/models';
 import { describeModelFailure } from '../../shared/model-quota';
 import { modelKeyError } from '../../shared/model-keys';
-import { ModelFailureInline, NoticeDetails } from './model-failure';
+import { ModelFailureInline, ProviderReason } from './model-failure';
 import { appPages } from '../../shared/app-links';
 import {
   connectionNeedsAttention,
@@ -938,7 +938,7 @@ export function ModelSettings() {
                       {failure ? (
                         <ModelFailureInline failure={failure} />
                       ) : (
-                        <NoticeDetails>{reason}</NoticeDetails>
+                        <ProviderReason>{reason}</ProviderReason>
                       )}
                     </div>
                   );
