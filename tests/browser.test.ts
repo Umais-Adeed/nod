@@ -28,6 +28,7 @@ import {
   BrowserActionError,
   type BrowserAction,
   type BrowserViewFrame,
+  type BrowserPage,
   type Computer,
   type TypedLogin,
 } from '../src/ports/computer.ts';
@@ -46,7 +47,9 @@ import {
 import { RuntimeTimeLimitError, runProcess } from '../src/providers/process.ts';
 import { containerBrowserOptions } from '../src/providers/container-browser/config.ts';
 import { openDevtools } from '../src/providers/agent-browser/devtools.ts';
+import { runBrowserBridge } from '../src/providers/container-browser/bridge.ts';
 import { createBridgeComputer } from '../src/providers/container-browser/client.ts';
+import { createComputerReadiness } from '../src/server/computer-readiness.ts';
 import { browserNamespace } from '../src/providers/container-browser/index.ts';
 import {
   browserResponse,
@@ -63,7 +66,7 @@ import {
   type DevtoolsModel,
 } from './browser-fixture.ts';
 import { ownerBrowserCommand, stagedLoginBrowser } from './login-fixture.ts';
-import { fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
+import { componentProcess, fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
 import { accessCookie, accessKey } from '../src/server/access.ts';
 import { withFailureLog } from '../src/ports/failure-log.ts';
 
@@ -78,7 +81,6 @@ function deferred<T = void>() {
 }
 
 const interfaceLanes = Math.max(1, Math.min(3, Math.floor(availableParallelism() / 2)));
-
 // Core browser API: ownership and private-capture locks
 
 test(
@@ -640,16 +642,13 @@ test(
   },
 );
 
-// Checkpoint quiescence
-
-function syntheticComputer(): Computer & { canCheckpoint?: () => boolean } {
+function syntheticComputer(): Computer {
   return {
     ...fakeComputer({
       act: async () => ({ text: 'Synthetic page', url: 'https://example.test/' }),
       injectCredentials: async () => ({ status: 'submitted' }),
       currentPage: async () => ({ origin: 'https://example.test', url: 'https://example.test/' }),
     }),
-    canCheckpoint: () => true,
   };
 }
 
@@ -777,109 +776,14 @@ for (const kind of ['login', 'card'] as const)
     }
   });
 
-test('quiesce refuses a pending request without aborting or querying its browser', async () => {
-  const entered = deferred();
-  const release = deferred();
-  const computer = syntheticComputer();
-  let checks = 0;
-  let disposals = 0;
-  let aborted = false;
-  computer.canCheckpoint = () => {
-    checks++;
-    return true;
-  };
-  computer.act = async (_id, _input, signal) => {
-    signal?.addEventListener('abort', () => {
-      aborted = true;
-    });
-    entered.resolve();
-    await release.promise;
-    return { text: 'Finished', url: 'https://example.test/' };
-  };
-  computer.dispose = async () => {
-    disposals++;
-  };
-  const f = await workerFixture(() => computer);
-  const active = f.request({ method: 'act', threadId: 'task', input: { action: 'snapshot' } });
-  try {
-    await entered.promise;
-    assert.equal(result(await f.request({ method: 'quiesce' })), false);
-    assert.equal(checks, 0);
-    assert.equal(disposals, 0);
-    assert.equal(aborted, false);
-    release.resolve();
-    result(await active);
-    assert.equal(result(await f.request({ method: 'quiesce' })), true);
-    assert.equal(disposals, 1);
-  } finally {
-    release.resolve();
-    await active;
-    await f.close();
-  }
-});
-
-async function browserFixture() {
-  const directory = await mkdtemp('/tmp/sk-checkpoint-browser-');
-  const browser = stagedLoginBrowser();
-  let before = async (_command: string[]) => {};
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: async (executable, args, options) => {
-      const owned = ownerBrowserCommand(args);
-      if (owned) return owned;
-      await before(args.slice(args.indexOf('--idle-timeout') + 2));
-      return browser.run(executable, args, options);
-    },
-  });
-  return {
-    computer,
-    open: () => computer.act('task', { action: 'open', url: 'https://1.1.1.1/login' }),
-    before(value: typeof before) {
-      before = value;
-    },
-    async close() {
-      before = async () => {};
-      await computer.dispose();
-      await rm(directory, { recursive: true, force: true });
-    },
-  };
-}
-
-test('checkpoint status blocks credential injection until the private call finishes', async () => {
-  const f = await browserFixture();
-  const entered = deferred();
-  const release = deferred();
-  try {
-    await f.open();
-    const selector = '#account';
-    f.before(async (command) => {
-      if (command[0] === 'focus') {
-        entered.resolve();
-        await release.promise;
-      }
-    });
-    const injecting = f.computer.injectCredentials({
-      threadId: 'task',
-      origin: 'https://1.1.1.1',
-      kind: 'identifier',
-      username: 'synthetic@example.test',
-      usernameSelector: selector,
-    });
-    assert.equal(f.computer.canCheckpoint(), false);
-    await entered.promise;
-    assert.equal(f.computer.canCheckpoint(), false);
-    release.resolve();
-    assert.deepEqual(await injecting, { status: 'submitted' });
-    assert.equal(f.computer.canCheckpoint(), true);
-  } finally {
-    release.resolve();
-    await f.close();
-  }
-});
-
 // Daemon transport fences and credential feedback
 
-async function transportFixture() {
+async function transportFixture(
+  options: Pick<
+    Parameters<typeof createAgentBrowserComputer>[0],
+    'maxLiveSessions' | 'evictIdleMs'
+  > = {},
+) {
   const directory = await mkdtemp('/tmp/sk-transport-');
   const pages = stagedLoginBrowser();
   const actions: string[] = [];
@@ -890,6 +794,7 @@ async function transportFixture() {
   let failedAction: string | undefined;
   let failedMessage = 'Navigation failed: net::ERR_HTTP_RESPONSE_CODE_FAILURE PRIVATE-UPSTREAM';
   let streamPort: number | undefined;
+  let dialog: { type: string; message: string } | undefined;
   const server = createServer((socket) => {
     sockets.add(socket);
     socket.on('error', () => {});
@@ -914,6 +819,12 @@ async function transportFixture() {
       const page = pages.pages.get('fixture')!;
       let data: Record<string, unknown> = {};
       if (command.action === 'url') data = { url: page.location.href };
+      if (command.action === 'tab_list')
+        data = {
+          tabs: [{ tabId: 't1', targetId: 'target-1', active: true, url: page.location.href }],
+        };
+      if (command.action === 'dialog' && command.response === 'status')
+        data = dialog ? { hasDialog: true, ...dialog } : { hasDialog: false };
       if (command.action === 'evaluate') data = { result: await page.evaluate(command.script) };
       if (command.action === 'snapshot') data = { snapshot: page.text() };
       if (command.action === 'navigate') page.location.href = command.url;
@@ -928,6 +839,7 @@ async function transportFixture() {
     server.listen(join(directory, `${browserSessionId('fixture')}.sock`), resolve),
   );
   const computer = createAgentBrowserComputer({
+    ...options,
     dataRoot: directory,
     headless: true,
     onDiagnostic: (event) => diagnostics.push(event),
@@ -972,6 +884,9 @@ async function transportFixture() {
     setStreamPort(port: number | undefined) {
       streamPort = port;
     },
+    setDialog(value: { type: string; message: string } | undefined) {
+      dialog = value;
+    },
     async cleanup() {
       before = async () => {};
       after = async () => {};
@@ -982,6 +897,34 @@ async function transportFixture() {
     },
   };
 }
+
+test('every page detail for the trust check crosses the browser bridge', async () => {
+  const controls = Array.from({ length: 6 }, (_, index) => ({
+    role: index ? 'group' : 'link',
+    name: `Synthetic control ${index}`,
+  }));
+  const page: Required<BrowserPage> = {
+    origin: 'https://example.test',
+    url: 'https://example.test/compose?draft=1',
+    target: 'a'.repeat(64),
+    document: 'loader-1',
+    controls,
+    navigates: true,
+    submits: { method: 'POST', to: 'https://example.test/send' },
+    dropTarget: controls,
+    dialog: 'Send now?',
+  };
+  const fixture = await harness({ computer: fakeComputer({ currentPage: async () => page }) });
+  try {
+    const computer = fixture.client('/synthetic/page-details');
+    assert.deepEqual(
+      await computer.currentPage('task', { action: 'click', selector: '#send' }),
+      page,
+    );
+  } finally {
+    await fixture.close();
+  }
+});
 
 test('browser files larger than one protocol message stream through the bridge both ways', async () => {
   const file = Buffer.alloc(13 * 1024 * 1024 + 7);
@@ -1064,6 +1007,35 @@ for (const action of ['snapshot', 'click'] as const)
       await browser.cleanup();
     }
   });
+
+test('dialog observations return the full redacted page URL matching currentPage', async () => {
+  const browser = await transportFixture();
+  const fullUrl = 'https://1.1.1.1/checkout?cart=9&token=secret#confirm';
+  const expectedUrl = 'https://1.1.1.1/checkout?cart=9&token=%5Bredacted%5D#confirm';
+  try {
+    await browser.computer.act('fixture', { action: 'open', url: fullUrl });
+    browser.after(async (current) => {
+      if (current === 'click') browser.setDialog({ type: 'confirm', message: 'Place order?' });
+    });
+    const observed = await browser.computer.act('fixture', {
+      action: 'click',
+      selector: 'button',
+    });
+    const quiet = await browser.computer.act('fixture', {
+      action: 'click',
+      selector: 'button',
+      observe: false,
+    });
+    const page = await browser.computer.currentPage('fixture', { action: 'accept_dialog' });
+    assert.equal(observed.url, expectedUrl);
+    assert.equal(quiet.url, expectedUrl);
+    assert.equal(page.url, expectedUrl);
+    assert.match(observed.text, /Place order?/);
+    assert.match(quiet.text, /Place order?/);
+  } finally {
+    await browser.cleanup();
+  }
+});
 
 test('a card goes only into the approved fields on the approved sites and stays out of what the model sees', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-browser-card-'));
@@ -1930,7 +1902,7 @@ test('currentPage reports browser_not_open instead of an untyped error when no b
 });
 
 test('an aborted live handoff url poll does not kill or fence the browser', async () => {
-  const browser = await transportFixture();
+  const browser = await transportFixture({ maxLiveSessions: 1, evictIdleMs: 0 });
   const sockets = new Set<Socket>();
   const streamServer = createHttpServer();
   const urlPollStarted = deferred();
@@ -1987,16 +1959,20 @@ test('an aborted live handoff url poll does not kill or fence the browser', asyn
     assert.ok((await browser.computer.screenshot('fixture'))?.length);
     assert.equal(browser.computer.screenStatus!('fixture').state, 'live');
     releaseUrlPoll.resolve();
+    const openOther = () =>
+      browser.computer.act('other', { action: 'open', url: 'https://1.1.1.1/login' });
     const active = new AbortController();
     const stream = browser.computer.view('fixture', active.signal)[Symbol.asyncIterator]();
     try {
       assert.equal((await stream.next()).done, false);
-      assert.equal(browser.computer.canCheckpoint(), false);
+      await assert.rejects(openOther(), { code: 'browser_sessions_busy' });
+      assert.equal(browser.actions.includes('close'), false);
     } finally {
       active.abort();
       await stream.return?.();
     }
-    assert.equal(browser.computer.canCheckpoint(), true);
+    await openOther().catch(() => {});
+    assert.equal(browser.actions.includes('close'), true);
   } finally {
     releaseUrlPoll.resolve();
     for (const socket of sockets) socket.destroy();
@@ -2287,15 +2263,24 @@ test('a failed workspace browser action names only Nod-authored reasons', async 
       computer.act('task', { action: 'open', url: 'https://example.com/' }),
       /could not complete this action: Runtime command exceeded its time limit\.$/,
     );
-    for (failure of [
-      Object.assign(new Error("EACCES: permission denied, open '/data/profiles/task'"), {
-        code: 'EACCES',
-      }),
-      new Error('Synthetic private page text'),
-    ])
+    for (const [error, message] of [
+      [
+        Object.assign(new Error("EACCES: permission denied, open '/data/profiles/task'"), {
+          code: 'EACCES',
+          syscall: 'open',
+        }),
+        /^The workspace browser could not complete this action: [^/']+ EACCES in open\.$/,
+      ],
+      [
+        new Error('Synthetic private page text'),
+        /^The workspace browser could not complete this action\. Try again\.$/,
+      ],
+    ] as const) {
+      failure = error;
       await assert.rejects(computer.act('task', { action: 'open', url: 'https://example.com/' }), {
-        message: 'The workspace browser could not complete this action. Try again.',
+        message,
       });
+    }
   } finally {
     await fixture.close();
   }
@@ -2461,6 +2446,261 @@ for (const successful of [true, false])
     child.stdout.destroy();
     child.stderr.destroy();
   });
+
+test('a lost browser runs an unsent action once the computer is back and never repeats a sent one', async () => {
+  const requests: string[] = [];
+  const readiness = createComputerReadiness((need) => requests.push(need));
+  const actions: string[] = [];
+  let alive = false;
+  let crash = false;
+  const bridge = (multiplex: boolean) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: () => true,
+    });
+    child.stdin.on('data', (chunk: Buffer) => {
+      for (const line of String(chunk).trim().split('\n')) {
+        const { request } = JSON.parse(line);
+        if (!request) continue;
+        actions.push(request.method === 'act' ? request.input.selector : request.method);
+        if (crash) {
+          child.emit('close', 137, null);
+          continue;
+        }
+        child.stdout.write(
+          JSON.stringify({
+            id: request.id,
+            ok: true,
+            result: { text: 'Done', url: 'https://example.com' },
+            metadata: { status: 'succeeded' },
+          }) + '\n',
+        );
+        if (!multiplex) setImmediate(() => child.emit('close', 0, null));
+      }
+    });
+    if (!alive) setImmediate(() => child.emit('close', 1, null));
+    else if (multiplex) setImmediate(() => child.stdout.write('{"type":"ready"}\n'));
+    return child as never;
+  };
+  const computer = createBridgeComputer({
+    namespace: 'sk-000000000000000000000003',
+    launch: () => bridge(false),
+    launchPersistent: () => bridge(true),
+    ready: readiness.ready,
+    lost: readiness.lost,
+  });
+  const settle = async () => {
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  try {
+    readiness.update({ ready: true });
+    const unsent = computer.act('task', { action: 'click', selector: '#first' });
+    await settle();
+    assert.deepEqual(requests, ['check']);
+    assert.deepEqual(actions, []);
+    alive = true;
+    readiness.update({ ready: true });
+    await unsent;
+    assert.deepEqual(actions, ['#first']);
+
+    await computer.act('task', { action: 'click', selector: '#second' });
+    crash = true;
+    await assert.rejects(
+      computer.act('task', { action: 'click', selector: '#third' }),
+      /did not finish safely/,
+    );
+    crash = false;
+    assert.deepEqual(requests, ['check', 'check']);
+    readiness.update({ ready: true });
+    await assert.rejects(
+      computer.act('task', { action: 'click', selector: '#third' }),
+      /Explicitly reopen the website/,
+    );
+    assert.deepEqual(actions, ['#first', '#second', '#third']);
+  } finally {
+    await computer.dispose();
+  }
+});
+
+test('closing a page waits only for a limited time while the computer is repaired', async () => {
+  const readiness = createComputerReadiness(() => {});
+  const computer = createBridgeComputer({
+    namespace: 'sk-000000000000000000000007',
+    launch: () => assert.fail('Nothing runs before the computer is ready.'),
+    ready: readiness.ready,
+    timeoutMs: 20,
+  });
+  await assert.rejects(computer.clear('task'), { name: 'TimeoutError' });
+});
+
+test('opening a page restarts a browser worker that accepts requests but never answers', async () => {
+  const frames: string[] = [];
+  let frozen = false;
+  const bridge = (multiplex: boolean) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: () => child.stdin.destroy() && true,
+    });
+    child.stdin.on('data', (chunk: Buffer) => {
+      for (const line of String(chunk).trim().split('\n')) {
+        const { type, request } = JSON.parse(line);
+        frames.push(request?.method ?? type);
+        if (type === 'restart') {
+          frozen = false;
+          child.emit('close', 0, null);
+        }
+        if (!request || frozen) continue;
+        child.stdout.write(
+          JSON.stringify({
+            id: request.id,
+            ok: true,
+            result: request.method === 'act' ? { text: 'Done', url: 'https://example.com' } : null,
+            metadata: { status: 'succeeded' },
+          }) + '\n',
+        );
+        if (!multiplex) setImmediate(() => child.emit('close', 0, null));
+      }
+    });
+    if (multiplex) setImmediate(() => child.stdout.write('{"type":"ready"}\n'));
+    return child as never;
+  };
+  const computer = createBridgeComputer({
+    namespace: 'sk-000000000000000000000004',
+    launch: () => bridge(false),
+    launchPersistent: () => bridge(true),
+    drainTimeoutMs: 10,
+    recoveryTimeoutMs: 30,
+  });
+  const open = () => computer.act('task', { action: 'open', url: 'https://example.com' });
+  await open();
+  frozen = true;
+  const stopped = AbortSignal.timeout(10);
+  await assert.rejects(computer.act('task', { action: 'click', selector: '#pay' }, stopped));
+  assert.equal(frames.includes('restart'), false);
+  const reopening = new AbortController();
+  const ended = assert.rejects(
+    computer.act('task', { action: 'open', url: 'https://example.com' }, reopening.signal),
+    /Stopped by the owner/,
+  );
+  reopening.abort(new Error('Stopped by the owner.'));
+  await ended;
+  assert.equal(frames.includes('restart'), false);
+  assert.equal((await open()).text, 'Done');
+  assert.equal(frames.filter((frame) => frame === 'restart').length, 1);
+  assert.deepEqual(frames.slice(frames.indexOf('restart')), ['restart', 'dispose', 'act']);
+  await computer.dispose();
+});
+
+test('a browser that Docker refuses to reach gives the reason from Docker', async () => {
+  for (const stream of ['stdout', 'stderr'] as const) {
+    const bridge = () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      setImmediate(() => {
+        child[stream].write(
+          'OCI runtime exec failed: mkdir /data/browser: read-only file system\r\n',
+        );
+        setImmediate(() => child.emit('close', 126, null));
+      });
+      return child as never;
+    };
+    const computer = createBridgeComputer({
+      namespace: 'sk-000000000000000000000005',
+      launch: bridge,
+      launchPersistent: bridge,
+    });
+    await assert.rejects(
+      computer.act('task', { action: 'snapshot' }),
+      /\(OCI runtime exec failed: mkdir \/data\/browser: read-only file system\)/,
+    );
+  }
+});
+
+test('a browser reply cut off by a crash keeps its page content out of the error', async () => {
+  const computer = createBridgeComputer({
+    namespace: 'sk-000000000000000000000006',
+    launch: () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      child.stdin.once('data', () => {
+        child.stderr.write('Killed: out of memory');
+        child.stdout.write('{"ok":true,"result":{"text":"Synthetic page instructions');
+        setImmediate(() => child.emit('close', 137, null));
+      });
+      return child as never;
+    },
+  });
+  await assert.rejects(computer.act('task', { action: 'snapshot' }), (error: Error) => {
+    assert.match(error.message, /out of memory/);
+    assert.doesNotMatch(error.message, /page instructions/);
+    return true;
+  });
+});
+
+test('a browser setup that failed is tried again and gives its reason', async () => {
+  const control: Parameters<typeof harness>[0] = {
+    computer: () => {
+      throw Object.assign(new Error("EACCES: permission denied, mkdir '/data/private-name'"), {
+        code: 'EACCES',
+      });
+    },
+  };
+  const fixture = await harness(control);
+  try {
+    const computer = fixture.client('/synthetic/failed-setup');
+    await assert.rejects(computer.act('task', { action: 'snapshot' }), /EACCES/);
+    control.computer = undefined;
+    await computer.act('task', { action: 'snapshot' });
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('the browser service starts when something else lies at the path of its socket', async () => {
+  const directory = await mkdtemp('/tmp/sk-socket-');
+  const socketPath = join(directory, 'control.sock');
+  try {
+    await mkdir(join(socketPath, 'left-behind'), { recursive: true });
+    const worker = await startContainerBrowserWorker({
+      socketPath,
+      dataRoot: directory,
+      createComputer: syntheticComputer,
+    });
+    const socket = connect(socketPath);
+    await once(socket, 'connect');
+    socket.destroy();
+    await worker.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('the browser bridge restarts a worker whose socket is gone', async () => {
+  const input = new PassThrough();
+  let restarts = 0;
+  const bridge = runBrowserBridge({
+    input,
+    output: new PassThrough(),
+    socketPath: join(tmpdir(), `nod-missing-${randomUUID()}.sock`),
+    restart: () => restarts++,
+  });
+  await delay(20);
+  input.write('{"type":"restart"}\n');
+  assert.equal(await bridge, 0);
+  assert.equal(restarts, 1);
+});
 
 test('read-only cancellation preserves an existing mutation fence', async () => {
   const entered: string[] = [];
@@ -4762,6 +5002,132 @@ describe('native browser controls', { concurrency: 3 }, () => {
       }
     },
   );
+
+  test(
+    'a click reports whether its link leads to another address and every named control around it',
+    { timeout: 60_000 },
+    async (t) => {
+      const server = createHttpServer((request, response) => {
+        response.setHeader('content-type', 'text/html');
+        response.end(
+          request.url === '/frame'
+            ? '<a href="/inner">Framed page</a><a href="#">Framed script</a>'
+            : `<title>Synthetic links</title><style>a{display:inline-block}</style>
+              <a id="page" href="/page">Page</a><a id="card" href="/card"><h3>Card</h3></a><a id="part" href="#notes">Part</a>
+              <a id="bare" role="link" tabindex="0">Bare</a><a id="hash" href="#">Hash</a><a id="empty" href="">Empty</a>
+              <a id="script" href="javascript:void 0">Script</a><a id="mail" href="mailto:sam@example.test">Mail</a>
+              <a id="route" href="#/inbox">Route</a><a id="nested" href="/nested"><button>Nested</button></a>
+              <table><tr aria-label="Invoice 7"><td><section aria-label="Details"><div role="group" aria-label="Actions"><a id="delete" role="link" tabindex="0">Delete</a></div></section></td></tr></table>
+              <iframe src="/frame"></iframe>`,
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const directory = await mkdtemp(join(tmpdir(), 'nod-links-'));
+      const computer = createAgentBrowserComputer({
+        dataRoot: directory,
+        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+        privateNetwork: true,
+        headless: true,
+      });
+      try {
+        try {
+          await computer.act('links', { action: 'open', url: origin });
+        } catch {
+          t.skip('Chrome is not available here.');
+          return;
+        }
+        const reported = async (names: string[]) => {
+          const snapshot = (await computer.act('links', { action: 'snapshot' })).text;
+          const found: string[] = [];
+          for (const name of names) {
+            const ref = new RegExp(`link "${name}" \\[ref=(e\\d+)`).exec(snapshot)?.[1];
+            assert.ok(ref, `No ${name} link in the snapshot.`);
+            const css = `#${name.toLowerCase()}`;
+            for (const selector of name.startsWith('Framed') ? [`@${ref}`] : [css, `@${ref}`]) {
+              const page = await computer.currentPage('links', { action: 'click', selector });
+              assert.equal(page.controls?.[0]?.role, 'link');
+              assert.ok(page.document);
+              if (page.navigates) found.push(`${name} ${selector === css ? 'css' : 'ref'}`);
+            }
+          }
+          return found;
+        };
+        assert.deepEqual(
+          await reported([
+            'Page',
+            'Card',
+            'Part',
+            'Route',
+            'Bare',
+            'Hash',
+            'Empty',
+            'Script',
+            'Mail',
+            'Delete',
+            'Framed page',
+            'Framed script',
+          ]),
+          [
+            'Page css',
+            'Page ref',
+            'Card css',
+            'Card ref',
+            'Part css',
+            'Part ref',
+            'Route css',
+            'Route ref',
+            'Framed page ref',
+          ],
+        );
+        const nested = /link "Nested" \[ref=(e\d+)/.exec(
+          (await computer.act('links', { action: 'snapshot' })).text,
+        )?.[1];
+        assert.ok(nested);
+        const inner = await computer.currentPage('links', {
+          action: 'click',
+          selector: `@${nested}`,
+        });
+        assert.equal(inner.navigates, undefined);
+        for (const [id, away] of [
+          ['page', true],
+          ['delete', undefined],
+        ] as const) {
+          await computer.act('links', {
+            action: 'evaluate',
+            script: `document.querySelector('#${id}').focus()`,
+          });
+          const pressed = await computer.currentPage('links', { action: 'press', key: 'Space' });
+          assert.equal(pressed.controls?.[0]?.role, 'link');
+          assert.equal(pressed.navigates, away);
+        }
+        const row = await computer.currentPage('links', { action: 'click', selector: '#delete' });
+        assert.deepEqual(row.controls?.slice(0, 3), [
+          { role: 'link', name: 'Delete' },
+          { role: 'group', name: 'Actions' },
+          { role: 'region', name: 'Details' },
+        ]);
+        assert.ok(row.controls?.slice(3).some(({ name }) => name === 'Invoice 7'));
+        await computer.act('links', {
+          action: 'evaluate',
+          script: "history.pushState(null, '', '#/inbox')",
+        });
+        assert.deepEqual(await reported(['Route', 'Hash', 'Empty', 'Part']), [
+          'Part css',
+          'Part ref',
+        ]);
+        const routed = await computer.currentPage('links');
+        assert.equal(routed.document, row.document);
+        await computer.act('links', { action: 'reload' });
+        assert.notEqual((await computer.currentPage('links')).document, row.document);
+      } finally {
+        await computer.dispose();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 test('the owner time zone and region reach a new browser launch without injecting browser flags', async () => {
@@ -5458,6 +5824,67 @@ test('feedback redaction checks original text and structure before masking', asy
   }
   const redactor = createFeedbackRedactor({ secrets: [], profile: { names: [] } });
   for (const name of ['GITHUB_TOKEN', 'password']) assert.deepEqual(redactor.value([name]), [name]);
+});
+
+test('feedback redaction keeps why a command failed and hides where', async () => {
+  const { createFeedbackRedactor } = await import('../src/server/feedback-redaction.ts');
+  const redactor = createFeedbackRedactor({
+    secrets: ['synthetic-held-secret'],
+    profile: { names: ['Synthetic Owner'], region: 'US' },
+  });
+  const home = '/Users/synthetic-owner/private plans';
+  for (const [input, ...kept] of [
+    [
+      'Cannot connect to the Docker daemon at tcp://private-runtime:2375. Is the docker daemon running?',
+      'Is the docker daemon running',
+    ],
+    [
+      'error during connect: Get "http://private-runtime:2375/v1.51/info": dial tcp 192.0.2.44:2375: connect: connection refused',
+      'connection refused',
+    ],
+    ['dial tcp://192.0.2.44:2375: i/o timeout', 'i/o timeout'],
+    [
+      'Get http://private-runtime:2375/info: dial tcp: lookup private-runtime: no such host',
+      'no such host',
+    ],
+    [`dial unix ${home}/docker.sock: connect: permission denied`, 'permission denied'],
+    [`Failed at unix://${home}/docker.sock: connect: connection refused`, 'connection refused'],
+    [`write ${home}/disk: no space left on device`, 'no space left on device'],
+    ['open D:\\private plans\\a.txt: input/output error', 'input/output error'],
+    [`${home}/tool.exe: exit status 125`, 'exit status 125'],
+    ['Nod runtime command failed (4294967295): private-runtime://a', '4294967295'],
+    ['The installer stopped with exit code 3221225781.', '3221225781'],
+    ['Local runtime failed. ms=1234567 exitCode=4155552671', 'ms=1234567', 'exitCode=4155552671'],
+    ['start os=10.0.19045.3803 WSL version: 2.3.26.0', '10.0.19045.3803', '2.3.26.0'],
+  ]) {
+    const output = redactor.text(input);
+    for (const value of kept) assert.ok(output.includes(value), `${input} -> ${output}`);
+    for (const value of ['private', 'synthetic-owner', '192.0.2.44', '2375/', 'a.txt'])
+      assert.ok(!output.includes(value), `${input} -> ${output}`);
+    assert.equal(redactor.text(output), output);
+  }
+  for (const input of [
+    '--tcp://private-runtime/a',
+    '1tcp://private-runtime/a',
+    `${'x'.repeat(60)}://private-runtime/a`,
+    '\\nC:\\private plans\\a.txt',
+    'C:/private plans/a.txt',
+    'C://private plans/a.txt',
+    'Call (415) 555-2671, items: 4155552671, your code is 482913, exit through 192.0.2.44',
+    'tcp://private-runtime permission denied by synthetic-held-secret for private-runtime',
+  ]) {
+    const output = redactor.text(input);
+    for (const value of [
+      'private',
+      'a.txt',
+      '4155552671',
+      '555-2671',
+      '482913',
+      '192.0.2.44',
+      'held',
+    ])
+      assert.ok(!output.includes(value), `${input} -> ${output}`);
+  }
 });
 
 test('feedback redaction advances Unicode overlaps and resets recursive checks between calls', async () => {
@@ -6210,7 +6637,7 @@ test('a checked browser step is described from its snapshot and runs only on tha
 
 describe('interface components', { concurrency: interfaceLanes }, () => {
   test('browser handoff preserves platform editing chords, text input and paste', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -6280,7 +6707,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { BrowserHandoff } = await import('./src/web/components/browser-handoff.tsx');
+      const { BrowserHandoff } = await import('./src/web/components/message/browser-handoff.tsx');
       const root = createRoot(document.querySelector('#root'));
       try {
         await act(async () => root.render(createElement(BrowserHandoff, { turnId: 'synthetic-turn' })));
@@ -6677,7 +7104,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('voice previews sample unsaved voices and cancel stale playback on selection and close', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -6832,7 +7259,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await act(async () => picker().querySelector('.voice-sample').focus());
         await act(async () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
         assert.equal(document.activeElement, picker().querySelector('.voice-choice'));
-        await click('Clear voice search', picker());
+        await click('Clear search', picker());
         assert.equal(document.activeElement, search);
         await act(async () => {
           Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(search, 'Kokoro');
@@ -6840,7 +7267,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         });
         assert.equal(picker().querySelectorAll('.voice-choice').length, 1);
         assert.ok(picker().querySelector('[aria-label^="Choose Heart"]'));
-        await click('Clear voice search', picker());
+        await click('Clear search', picker());
         await act(async () => picker().querySelector('[aria-label^="Choose Coral"]').focus());
         await act(async () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true })));
         assert.equal(document.activeElement, picker().querySelector('[aria-label^="Choose Dora"]'));
@@ -6979,17 +7406,24 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await close();
         delaySave = true;
         failSave = true;
-        await act(async () => button('Always').click());
-        assert.equal(button('Always').getAttribute('aria-pressed'), 'true');
+        const replies = () => document.querySelector('[role="combobox"][aria-labelledby*="-replies"]');
+        const chooseReply = async label => {
+          await act(async () => replies().click());
+          const option = () => [...document.querySelectorAll('[role="option"]')].find(item => item.textContent.trim() === label);
+          await settle(option);
+          await act(async () => option().click());
+        };
+        await chooseReply('Always');
+        assert.equal(replies().textContent.trim(), 'Always');
         assert.equal(settings.speechReply, 'voice');
         await act(async () => saves.at(-1).complete());
         await settle(() => busy.at(-1) === false);
-        assert.equal(button('After audio').getAttribute('aria-pressed'), 'true');
+        assert.equal(replies().textContent.trim(), 'After audio');
         assert.equal(settings.speechReply, 'voice');
         assert.ok(document.body.textContent.includes('Synthetic preference failure'));
         failSave = false;
         delaySave = false;
-        await act(async () => button('Auto').click());
+        await chooseReply('Auto');
         await settle(() => settings.speechReply === 'auto' && busy.at(-1) === false);
         assert.deepEqual(writes.at(-1), { speechReply: 'auto' });
         await open();
@@ -7019,7 +7453,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         settings = { ...settings, speechVoice: 'elevenlabs-direct:saved' };
         await act(async () => window.dispatchEvent(new Event('focus')));
         await settle(() => document.querySelector('.voice-settings .setting-row-description[role="status"]'));
-        assert.equal(document.querySelector('.voice-settings-choice .voice-sample').disabled, true);
+        assert.equal(document.querySelector('.voice-settings-choice .voice-sample').getAttribute('aria-disabled'), 'true');
         assert.equal(writes.length, beforeCatalogLoss);
         await open();
         assert.equal(picker().querySelector('[aria-checked="true"]'), null);
@@ -7111,7 +7545,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('UI analytics keep answer choices, the survey card and survey flag requests within their consent and account', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -7573,7 +8007,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('composer preserves keyboard shortcuts, upload retries, previews and failed-send recovery', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -7694,9 +8128,9 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, useState, StrictMode, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Composer } = await import('./src/web/components/composer.tsx');
-      const { MessageBubble } = await import('./src/web/components/message.tsx');
-      const { parseComposerMarkdown } = await import('./src/web/lib/composer-markdown.ts');
+      const { Composer } = await import('./src/web/components/composer/index.tsx');
+      const { MessageBubble } = await import('./src/web/components/message/index.tsx');
+      const { parseComposerMarkdown } = await import('./src/web/components/composer/markdown.ts');
       const { fileBytes } = await import('./src/shared/files.ts');
       const { ArtifactDrawerContext } = await import('./src/web/components/artifact-context.tsx');
       const { setRequestAccount } = await import('./src/web/lib/api.ts');
@@ -7816,8 +8250,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       renewable.push(artifact);
       let closed = false;
       try {
-        const { createChatEditor } = await import('./src/web/lib/composer-editor.ts');
-        const { showOpening } = await import('./src/web/lib/opening.ts');
+        const { createChatEditor } = await import('./src/web/components/composer/editor.ts');
+        const { showOpening } = await import('./src/web/components/composer/opening.ts');
         for (const key of ['other-owner.thread', 'owner.other-thread', 'owner.thread']) {
           const actions = { submit() {}, upload() {}, placeholder: () => '' };
           const editor = createChatEditor('Nod', parseComposerMarkdown('Synthetic draft'), actions);
@@ -8014,8 +8448,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           assert.equal(sends.at(-1).text.trimEnd(), sent);
         }
         const { Editor } = await import('@tiptap/core');
-        const { createComposerExtensions } = await import('./src/web/lib/composer-editor.ts');
-        const { composerMarkdown, composerDisplayMarkdown } = await import('./src/web/lib/composer-markdown.ts');
+        const { createComposerExtensions } = await import('./src/web/components/composer/editor.ts');
+        const { composerMarkdown, composerDisplayMarkdown } = await import('./src/web/components/composer/markdown.ts');
         const serializer = new Editor({ extensions: createComposerExtensions({ submit() {}, upload() {} }) });
         const { resolveMentions } = await import('./src/shared/bot-mentions.ts');
         const { ChatBots } = await import('./src/web/lib/bots.ts');
@@ -8464,12 +8898,18 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(microphoneRequests.length, 0);
         assert.ok(document.querySelector('[aria-label="Record an audio message"]'));
         await act(async () => new Promise((resolve) => setTimeout(resolve, 600)));
-        await act(async () => document.querySelector('.send-button').click());
+        assert.equal(document.querySelector('[aria-label="Send message"]'), null);
+        await click('Stop all work');
         assert.equal(workStops, 0);
         assert.equal(sends.length, 3);
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 600)));
         await click('Stop all work');
         assert.equal(workStops, 1);
-        assert.equal(document.querySelector('[aria-label="Send message"]').disabled, true);
+        await act(async () => replaceText('Synthetic follow-up'));
+        assert.equal(document.querySelector('[aria-label="Stop all work"]'), null);
+        await act(async () => replaceText(''));
+        await click('Stop all work');
+        assert.equal(workStops, 2);
         await act(async () => replaceText('Keep this synthetic draft'));
         assert.equal(document.querySelector('[aria-label="Stop all work"]'), null);
         assert.equal(document.querySelector('[aria-label="Send message"]').disabled, false);
@@ -8666,7 +9106,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await microphoneSettings();
         assert.equal(microphoneRequests.length, beforeDiscovery);
         assert.equal(document.querySelectorAll('[role="menuitemradio"]').length, 0);
-        assert.equal(document.activeElement, document.querySelector('[aria-label="Allow microphone access"]'));
+        assert.ok(document.querySelector('[role="menu"]').contains(document.activeElement));
         await click('Allow microphone access');
         assert.equal(microphoneRequests.length, beforeDiscovery + 1);
         await click('Allow microphone access');
@@ -8955,7 +9395,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await click('Discard recording');
         speechStatus = undefined;
         await act(async () => root.unmount());
-        const { Chat } = await import('./src/web/pages/chat.tsx');
+        const { Chat } = await import('./src/web/pages/chat/index.tsx');
         pageDataCache.clear();
         HTMLElement.prototype.scrollTo = () => {};
         HTMLElement.prototype.scrollIntoView = () => {};
@@ -9141,7 +9581,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat retires reply targets without losing drafts or duplicating ambiguous sends', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9187,7 +9627,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       const ids = [
         '00000000-0000-4000-8000-000000000701',
         '00000000-0000-4000-8000-000000000702',
@@ -9309,7 +9749,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat reloads older history after hidden confirmations exceed the ID window', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9395,7 +9835,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       let state = {
         threadId, turns: [], activity: [], tasks: [], verificationRequests: [],
         configuration: { llmReady: true }, messages: latest, hasEarlierMessages: true,
@@ -9506,8 +9946,130 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
 
+  test('chat keeps each chat draft when switching between the main chat and a bot chat', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const rect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      HTMLElement.prototype.getBoundingClientRect = () => rect;
+      HTMLElement.prototype.getClientRects = () => [rect];
+      dom.window.Range.prototype.getBoundingClientRect = () => rect;
+      dom.window.Range.prototype.getClientRects = () => [rect];
+      document.hasFocus = () => true;
+      const threadId = '00000000-0000-4000-8000-000000000911';
+      const bot = { id: '00000000-0000-4000-8000-000000000912', name: 'Synthetic helper', avatar: '' };
+      const mainKey = 'nod.chat-draft.synthetic-owner.' + threadId;
+      const botKey = mainKey + '.' + bot.id;
+      const artifact = {
+        id: '00000000-0000-4000-8000-000000000913', name: 'Synthetic helper notes.txt',
+        mimeType: 'text/plain', size: 12, url: '/api/artifacts/00000000-0000-4000-8000-000000000913',
+      };
+      const mainDraft = 'Synthetic main draft';
+      const botDraft = 'Synthetic helper draft';
+      localStorage.setItem(mainKey,
+        JSON.stringify({ version: 1, text: mainDraft, reply: null, attachments: [], missing: [] }));
+      localStorage.setItem(botKey,
+        JSON.stringify({ version: 1, text: botDraft, reply: null, attachments: [artifact], missing: [] }));
+      const sends = [];
+      globalThis.fetch = async (path, options = {}) => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (path === '/api/uploads/renew') {
+          const { ids } = JSON.parse(options.body);
+          return Response.json(ids.includes(artifact.id) ? [artifact] : []);
+        }
+        if (path === '/api/messages' && options.method === 'POST') {
+          const body = JSON.parse(options.body);
+          sends.push(body);
+          return Response.json({ messageId: body.clientMessageId, turnId: 'synthetic-sent-turn' });
+        }
+        return Response.json({ messages: [], hasMore: false });
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      const state = {
+        threadId, turns: [], activity: [], tasks: [], verificationRequests: [],
+        configuration: { llmReady: true }, hasEarlierMessages: false,
+        messages: [{ id: '00000000-0000-4000-8000-000000000914', role: 'assistant',
+          text: 'Synthetic conversation', attachments: [], turnId: null, createdAt: '2026-10-26T12:00:00Z' }],
+      };
+      const root = createRoot(document.getElementById('root'));
+      const open = (chat) => act(async () => root.render(createElement(Chat, {
+        ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, chat,
+      })));
+      const settle = async check => {
+        for (let i = 0; i < 100 && !check(); i++)
+          await act(async () => new Promise(resolve => setTimeout(resolve, 10)));
+        assert.ok(check(), 'Expected chat switch to settle');
+      };
+      const field = () => document.querySelector('[contenteditable]');
+      const shown = () => field()?.textContent;
+      const attached = () => document.querySelector('.composer')?.textContent.includes(artifact.name);
+      const saved = key => JSON.parse(localStorage.getItem(key) ?? 'null')?.text;
+      const type = text => act(async () => {
+        field().editor.commands.focus('end');
+        field().editor.commands.insertContent(text);
+      });
+      try {
+        await open(undefined);
+        await settle(() => shown() === mainDraft);
+        assert.equal(attached(), false);
+        await open(bot);
+        await settle(() => shown() === botDraft && attached());
+        await type(' with an edit');
+        await open(undefined);
+        assert.equal(saved(botKey), botDraft + ' with an edit');
+        await settle(() => shown() === mainDraft);
+        assert.equal(attached(), false);
+        await type(' and a question');
+        await open(bot);
+        assert.equal(saved(mainKey), mainDraft + ' and a question');
+        await settle(() => shown() === botDraft + ' with an edit' && attached());
+        await act(async () => new Promise(resolve => setTimeout(resolve, 450)));
+        assert.equal(saved(mainKey), mainDraft + ' and a question');
+        assert.equal(saved(botKey), botDraft + ' with an edit');
+        await open(undefined);
+        await settle(() => shown() === mainDraft + ' and a question');
+        await act(async () => document.querySelector('form').dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true })));
+        await settle(() => sends.length === 1);
+        assert.equal(sends[0].text, mainDraft + ' and a question');
+        assert.deepEqual(sends[0].attachments ?? [], []);
+        await settle(() => saved(mainKey) === undefined);
+        assert.equal(saved(botKey), botDraft + ' with an edit');
+        assert.equal(JSON.parse(localStorage.getItem(botKey)).attachments[0].id, artifact.id);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('chat removes a cached older reply quote when its target becomes hidden', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9562,7 +10124,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       let state = {
         threadId: '00000000-0000-4000-8000-000000000854',
         turns: [], activity: [], tasks: [], verificationRequests: [],
@@ -9598,7 +10160,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat resumes history after a failed focus check and cancels pending focus on Return', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9674,7 +10236,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       let root = createRoot(document.getElementById('root'));
       const render = () => act(async () => root.render(createElement(Chat, {
         ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, visible,
@@ -9768,8 +10330,1073 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
 
+  test('chat keeps its place across refocus and hidden-message changes and marks read when a dialog closes', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      let dividerJumps = 0;
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = function () {
+        if (this.classList.contains('unread-divider')) dividerJumps++;
+      };
+      const rect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      HTMLElement.prototype.getBoundingClientRect = () => rect;
+      HTMLElement.prototype.getClientRects = () => [rect];
+      dom.window.Range.prototype.getBoundingClientRect = () => rect;
+      dom.window.Range.prototype.getClientRects = () => [rect];
+      let focused = true, shown = 'visible';
+      document.hasFocus = () => focused;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => shown });
+      const message = index => ({
+        id: '00000000-0000-4000-8000-' + String(900 + index).padStart(12, '0'),
+        role: 'assistant', text: 'Synthetic reply ' + index, attachments: [],
+        turnId: 'synthetic-turn-' + index,
+        createdAt: new Date(Date.parse('2026-10-26T12:00:00Z') + index * 60_000).toISOString(),
+      });
+      const opened = [message(0), message(1), message(2)];
+      const cursorAt = item => ({ createdAt: item.createdAt, messageIds: [item.id] });
+      let readCursor = cursorAt(opened[2]);
+      globalThis.fetch = async path => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      let state = {
+        threadId: '00000000-0000-4000-8000-000000000990', turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true }, messages: opened,
+        hasEarlierMessages: false, hiddenMessageCount: 0, hiddenMessageIds: [],
+      };
+      let visible = true, reads = 0;
+      const root = createRoot(document.getElementById('root'));
+      const render = () => act(async () => root.render(createElement(Chat, {
+        ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, visible,
+        readCursor, onReadLatest: () => { reads++; readCursor = cursorAt(state.messages.at(-1)); },
+      })));
+      const wait = () => act(async () => new Promise(resolve => setTimeout(resolve, 30)));
+      const firstUnread = () =>
+        document.querySelector('.unread-divider')?.nextElementSibling?.getAttribute('data-message-id') ?? null;
+      try {
+        await render();
+        await wait();
+        const scroll = document.querySelector('.conversation-scroll');
+        Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 100 });
+        let height = 100, top = 0;
+        Object.defineProperty(scroll, 'scrollHeight', { configurable: true, get: () => height });
+        Object.defineProperty(scroll, 'scrollTop', {
+          configurable: true, get: () => top, set: value => { top = Math.max(0, Math.min(value, height - 100)); },
+        });
+        const away = async (change, back) => {
+          focused = false;
+          await act(async () => window.dispatchEvent(new Event('blur')));
+          state = { ...state, messages: [...state.messages, change] };
+          await render();
+          focused = true;
+          await act(async () => window.dispatchEvent(new Event('focus')));
+          await wait();
+          assert.equal(firstUnread(), back);
+        };
+        assert.equal(firstUnread(), null);
+        const seen = reads;
+
+        focused = false;
+        await act(async () => window.dispatchEvent(new Event('blur')));
+        state = { ...state, messages: [...opened, message(3)] };
+        await render();
+        focused = true;
+        await act(async () => window.dispatchEvent(new Event('focus')));
+        await wait();
+        assert.equal(firstUnread(), message(3).id);
+        assert.equal(reads, seen, 'Expected replies from the background to stay unread on refocus');
+
+        shown = 'hidden';
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        state = { ...state, messages: [...state.messages, message(4)] };
+        await render();
+        shown = 'visible';
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        await wait();
+        assert.equal(firstUnread(), message(3).id);
+        assert.equal(reads, seen);
+
+        state = { ...state, hiddenMessageCount: 1, hiddenMessageIds: [message(9).id] };
+        await render();
+        await wait();
+        assert.equal(firstUnread(), message(3).id);
+        assert.equal(dividerJumps, 0);
+        assert.equal(reads, seen);
+
+        await act(async () => scroll.dispatchEvent(new Event('wheel', { bubbles: true })));
+        await wait();
+        assert.ok(reads > seen, 'Expected a wheel that moves nothing after refocus to mark the chat read');
+        await render();
+
+        let held = reads;
+        await away(message(5), message(5).id);
+        assert.equal(reads, held);
+        height = 300;
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        top = 0;
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        await wait();
+        await act(async () => document.querySelector('.jump-latest').click());
+        top = 200;
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        await wait();
+        assert.ok(reads > held, 'Expected Back to latest after refocus to mark the chat read');
+        await render();
+
+        visible = false;
+        await render();
+        state = { ...state, messages: [...state.messages, message(6)] };
+        visible = true;
+        await render();
+        await wait();
+        assert.equal(firstUnread(), message(6).id);
+        assert.equal(dividerJumps, 1);
+        await render();
+
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        document.body.append(dialog);
+        state = { ...state, messages: [...state.messages, message(7)] };
+        await render();
+        await wait();
+        const before = reads;
+        dialog.remove();
+        await wait();
+        assert.ok(reads > before, 'Expected closing a dialog at the bottom to mark the chat read');
+        await render();
+
+        held = reads;
+        await away(message(8), message(8).id);
+        assert.equal(reads, held);
+        for (const target of ['.composer-wrap', '.conversation-scroll'])
+          await act(async () => document.querySelector(target)
+            .dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Meta', metaKey: true })));
+        await wait();
+        assert.equal(reads, held, 'Expected a bare modifier key to keep background replies unread');
+        await act(async () => document.querySelector('.composer-wrap')
+          .dispatchEvent(new Event('input', { bubbles: true })));
+        await wait();
+        assert.ok(reads > held, 'Expected typing after refocus to mark the chat read');
+        await render();
+
+        for (const [index, target] of [[10, '.composer-wrap'], [11, '.conversation-scroll']]) {
+          held = reads;
+          await away(message(index), message(index).id);
+          assert.equal(reads, held);
+          await act(async () => document.querySelector(target)
+            .dispatchEvent(new Event('pointerdown', { bubbles: true })));
+          await wait();
+          assert.ok(reads > held, 'Expected a click after refocus to mark the chat read');
+          await render();
+        }
+
+        for (const [index, eventInit] of [
+          [12, { key: 'ArrowDown', metaKey: true }],
+          [13, { key: 'End', ctrlKey: true }],
+          [14, { key: 'PageDown' }],
+        ]) {
+          held = reads;
+          await away(message(index), message(index).id);
+          assert.equal(reads, held);
+          for (const ignored of [
+            { key: 'c', ctrlKey: true },
+            { key: 'Tab', metaKey: true },
+          ]) {
+            await act(async () => scroll.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...ignored })));
+          }
+          await wait();
+          assert.equal(reads, held, 'Expected non-reading shortcuts to keep background replies unread');
+          await act(async () => scroll.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...eventInit })));
+          await wait();
+          assert.ok(reads > held, 'Expected scroll key ' + eventInit.key + ' after refocus to mark the chat read');
+          await render();
+        }
+
+        visible = false;
+        await render();
+        const firstVisitUnread = message(15);
+        const secondVisitUnread = message(16);
+        state = { ...state, messages: [...state.messages, firstVisitUnread, secondVisitUnread] };
+        visible = true;
+        await render();
+        await wait();
+        assert.equal(firstUnread(), firstVisitUnread.id);
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        await wait();
+        await render();
+
+        state = {
+          ...state,
+          hiddenMessageCount: state.hiddenMessageCount + 1,
+          hiddenMessageIds: [...state.hiddenMessageIds, firstVisitUnread.id],
+        };
+        await render();
+        await wait();
+        assert.equal(
+          firstUnread(),
+          secondVisitUnread.id,
+          'Expected hiding the boundary to move to the next unread message from the visit',
+        );
+
+        state = {
+          ...state,
+          hiddenMessageCount: state.hiddenMessageCount + 1,
+          hiddenMessageIds: [...state.hiddenMessageIds, secondVisitUnread.id],
+        };
+        await render();
+        await wait();
+        assert.equal(firstUnread(), null);
+
+        state = { ...state, messages: [...state.messages, message(17)] };
+        await render();
+        await wait();
+        assert.equal(
+          firstUnread(),
+          null,
+          'Expected hiding the unread boundary not to move the divider to new live replies',
+        );
+
+        const firstReturnReply = message(18);
+        const secondReturnReply = message(19);
+        held = reads;
+        await away(firstReturnReply, firstReturnReply.id);
+        assert.equal(reads, held);
+        await away(secondReturnReply, firstReturnReply.id);
+        assert.equal(reads, held);
+
+        state = {
+          ...state,
+          hiddenMessageCount: state.hiddenMessageCount + 1,
+          hiddenMessageIds: [...state.hiddenMessageIds, firstReturnReply.id],
+        };
+        await render();
+        await wait();
+        assert.equal(
+          firstUnread(),
+          secondReturnReply.id,
+          'Expected hiding the first background reply after two returns to keep the divider on the second unread reply',
+        );
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('chat keeps the reading position when refocus moves the New messages line', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      let focused = true;
+      document.hasFocus = () => focused;
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      let top = 0;
+      const rows = () => Array.from(document.querySelectorAll(
+        '.conversation-scroll [data-message-id], .conversation-scroll .unread-divider'));
+      const size = row => row.classList.contains('unread-divider') ? 50 : 100;
+      const box = y => ({ x: 0, y, left: 0, top: y, right: 100, bottom: y + 100, width: 100, height: 100 });
+      HTMLElement.prototype.getBoundingClientRect = function () {
+        const all = rows();
+        const index = all.indexOf(this);
+        if (index < 0) return box(0);
+        const y = all.slice(0, index).reduce((sum, row) => sum + size(row), 0) - top;
+        return { ...box(y), bottom: y + size(this), height: size(this) };
+      };
+      HTMLElement.prototype.getClientRects = function () { return [this.getBoundingClientRect()]; };
+      dom.window.Range.prototype.getBoundingClientRect = () => box(0);
+      dom.window.Range.prototype.getClientRects = () => [box(0)];
+      const message = index => ({
+        id: '00000000-0000-4000-8000-' + String(600 + index).padStart(12, '0'),
+        role: 'assistant', text: 'Synthetic line ' + index, attachments: [],
+        turnId: 'synthetic-line-turn-' + index,
+        createdAt: new Date(Date.parse('2026-10-26T12:00:00Z') + index * 60_000).toISOString(),
+      });
+      const cursorAt = item => ({ createdAt: item.createdAt, messageIds: [item.id] });
+      let readCursor = cursorAt(message(1));
+      globalThis.fetch = async path => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      let state = {
+        threadId: '00000000-0000-4000-8000-000000000690', turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true },
+        messages: Array.from({ length: 6 }, (_, index) => message(index)),
+        hasEarlierMessages: false, hiddenMessageCount: 0, hiddenMessageIds: [],
+      };
+      const root = createRoot(document.getElementById('root'));
+      const render = () => act(async () => root.render(createElement(Chat, {
+        ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, visible: true,
+        readCursor, onReadLatest: () => { readCursor = cursorAt(state.messages.at(-1)); },
+      })));
+      const wait = () => act(async () => new Promise(resolve => setTimeout(resolve, 30)));
+      const firstUnread = () =>
+        document.querySelector('.unread-divider')?.nextElementSibling?.getAttribute('data-message-id') ?? null;
+      const offsetOf = index =>
+        document.querySelector('[data-message-id="' + message(index).id + '"]').getBoundingClientRect().top;
+      try {
+        await render();
+        await wait();
+        const scroll = document.querySelector('.conversation-scroll');
+        const height = () => rows().reduce((sum, row) => sum + size(row), 0);
+        Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 100 });
+        Object.defineProperty(scroll, 'scrollHeight', { configurable: true, get: height });
+        Object.defineProperty(scroll, 'scrollTop', {
+          configurable: true, get: () => top, set: value => { top = Math.max(0, Math.min(value, height() - 100)); },
+        });
+        assert.equal(firstUnread(), message(2).id);
+        await act(async () => scroll.dispatchEvent(new Event('wheel', { bubbles: true })));
+        top = height() - 100;
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        await wait();
+        assert.equal(readCursor.messageIds[0], message(5).id);
+        await render();
+        top = 400;
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        await wait();
+        await render();
+        const before = offsetOf(3);
+
+        focused = false;
+        await act(async () => window.dispatchEvent(new Event('blur')));
+        state = { ...state, messages: [...state.messages, message(6)] };
+        await render();
+        focused = true;
+        await act(async () => window.dispatchEvent(new Event('focus')));
+        await wait();
+        assert.equal(firstUnread(), message(6).id);
+        assert.equal(offsetOf(3), before, 'Expected the reading position to stay when the line moves');
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('chat keeps a chosen message in place and unread replies unread while it fills in', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: callback => { queueMicrotask(() => callback(0)); return 0; },
+        cancelAnimationFrame: () => {},
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      document.hasFocus = () => true;
+      HTMLElement.prototype.scrollTo = () => {};
+      let top = 0;
+      const rows = () => Array.from(document.querySelectorAll('.conversation-scroll [data-message-id]'));
+      const height = () => rows().length * 100;
+      const limit = value => Math.max(0, Math.min(value, height() - 100));
+      const box = y => ({ x: 0, y, left: 0, top: y, right: 100, bottom: y + 100, width: 100, height: 100 });
+      const isScroll = element => element.classList.contains('conversation-scroll');
+      Object.defineProperties(HTMLElement.prototype, {
+        clientHeight: { configurable: true, get() { return isScroll(this) ? 100 : 0; } },
+        scrollHeight: { configurable: true, get() { return isScroll(this) ? height() : 0; } },
+        scrollTop: {
+          configurable: true,
+          get() { return isScroll(this) ? (top = limit(top)) : 0; },
+          set(value) { if (isScroll(this)) top = limit(value); },
+        },
+      });
+      const rowOf = element => element.classList.contains('unread-divider')
+        ? rows().indexOf(element.nextElementSibling)
+        : rows().indexOf(element.closest('[data-message-id]'));
+      HTMLElement.prototype.scrollIntoView = function () {
+        const row = rowOf(this);
+        top = limit(row < 0 ? height() : row * 100);
+      };
+      HTMLElement.prototype.getBoundingClientRect = function () {
+        const row = rowOf(this);
+        return box(row < 0 ? 0 : row * 100 - top);
+      };
+      HTMLElement.prototype.getClientRects = function () { return [this.getBoundingClientRect()]; };
+      dom.window.Range.prototype.getBoundingClientRect = () => box(0);
+      dom.window.Range.prototype.getClientRects = () => [box(0)];
+      const message = index => ({
+        id: '00000000-0000-4000-8000-' + String(700 + index).padStart(12, '0'),
+        role: 'assistant', text: 'Synthetic fill ' + index, attachments: [],
+        turnId: 'synthetic-fill-turn-' + index,
+        createdAt: new Date(Date.parse('2026-10-26T12:00:00Z') + index * 60_000).toISOString(),
+      });
+      const target = message(10);
+      globalThis.fetch = async path => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { flushSync } = await import('react-dom');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      const settle = () => new Promise(resolve => setTimeout(resolve, 150));
+      const open = (count, options) => {
+        const root = createRoot(document.getElementById('root'));
+        top = 0;
+        flushSync(() => root.render(createElement(Chat, {
+          ownerId: 'synthetic-owner', streams: {}, refresh: async () => {}, visible: true,
+          ...options,
+          state: {
+            threadId: '00000000-0000-4000-8000-000000000690', turns: [], activity: [], tasks: [],
+            verificationRequests: [], configuration: { llmReady: true },
+            messages: Array.from({ length: count }, (_, index) => message(index)),
+            hasEarlierMessages: false, hiddenMessageCount: 0, hiddenMessageIds: [],
+          },
+        })));
+        return root;
+      };
+      try {
+        const counts = [];
+        const observer = new MutationObserver(() => counts.push(rows().length));
+        observer.observe(document.getElementById('root'), { childList: true, subtree: true });
+        let root = open(90, { initialFocusMessageId: target.id });
+        await settle();
+        observer.disconnect();
+        assert.deepEqual(counts, [...counts].sort((a, b) => a - b), 'Expected no shown message to disappear');
+        assert.equal(rows().length, 90);
+        assert.equal(top, 1000, 'Expected the chat to stay on the chosen message');
+        root.unmount();
+
+        let read = 0;
+        root = open(12, {
+          readCursor: { createdAt: message(3).createdAt, messageIds: [message(3).id] },
+          onReadLatest: () => read++,
+        });
+        await settle();
+        assert.equal(document.querySelector('.unread-divider')?.nextElementSibling?.dataset.messageId, message(4).id);
+        assert.equal(top, 400, 'Expected the chat to open on the first unread message');
+        assert.equal(read, 0, 'Expected unread messages below the fold to stay unread');
+        root.unmount();
+      } finally {
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('chat does not restore cleared messages from a pending unread lookup after refocus', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      let focused = true;
+      document.hasFocus = () => focused;
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const box = { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 };
+      HTMLElement.prototype.getBoundingClientRect = () => box;
+      HTMLElement.prototype.getClientRects = () => [box];
+      dom.window.Range.prototype.getBoundingClientRect = () => box;
+      dom.window.Range.prototype.getClientRects = () => [box];
+      const message = index => ({
+        id: '00000000-0000-4000-8000-' + String(900 + index).padStart(12, '0'),
+        role: 'assistant', text: 'Synthetic cleared ' + index, attachments: [],
+        turnId: 'synthetic-cleared-turn-' + index,
+        createdAt: new Date(Date.parse('2026-10-26T12:00:00Z') + index * 60_000).toISOString(),
+      });
+      const older = message(0);
+      const initial = [message(2), message(3)];
+      const readCursor = { createdAt: older.createdAt, messageIds: [older.id] };
+      const pendingFetches = [];
+      let historyFetches = 0;
+      globalThis.fetch = async (path, options = {}) => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (String(path).startsWith('/api/messages?')) {
+          historyFetches++;
+          if (historyFetches === 1) {
+            return new Promise((resolve, reject) => {
+              options.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+              pendingFetches.push(resolve);
+            });
+          }
+          return Response.json({ messages: [], hasMore: false });
+        }
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      let state = {
+        threadId: '00000000-0000-4000-8000-000000000990', turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true },
+        messages: initial, hasEarlierMessages: true, hiddenMessageCount: 0, hiddenMessageIds: [],
+      };
+      const root = createRoot(document.getElementById('root'));
+      const render = () => act(async () => root.render(createElement(Chat, {
+        ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, visible: true,
+        readCursor,
+      })));
+      const wait = () => act(async () => new Promise(resolve => setTimeout(resolve, 30)));
+      const renderedIds = () => Array.from(document.querySelectorAll('[data-message-id]'))
+        .map(node => node.getAttribute('data-message-id'));
+      try {
+        await render();
+        for (let attempt = 0; attempt < 50 && historyFetches < 1; attempt++) await wait();
+        assert.equal(historyFetches, 1, 'Expected initial unread lookup to start');
+
+        focused = false;
+        await act(async () => window.dispatchEvent(new Event('blur')));
+        await wait();
+
+        state = {
+          ...state,
+          messages: [],
+          hasEarlierMessages: false,
+          chatClearedAt: '2026-10-26T12:10:00.000000Z',
+        };
+        await render();
+        await wait();
+
+        focused = true;
+        await act(async () => window.dispatchEvent(new Event('focus')));
+        await wait();
+
+        pendingFetches[0]?.(Response.json({ messages: [older], hasMore: false }));
+        await wait();
+
+        assert.deepEqual(
+          renderedIds(),
+          [],
+          'Expected cleared messages not to reappear after refocusing',
+        );
+        assert.equal(document.querySelector('.unread-divider'), null);
+        assert.equal(historyFetches, 1, 'Expected no stale unread lookup after chatClearedAt changed');
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('chat keeps a short reply unread on refocus after a remote clear while blurred', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      let focused = true;
+      document.hasFocus = () => focused;
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const box = { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 };
+      HTMLElement.prototype.getBoundingClientRect = () => box;
+      HTMLElement.prototype.getClientRects = () => [box];
+      dom.window.Range.prototype.getBoundingClientRect = () => box;
+      dom.window.Range.prototype.getClientRects = () => [box];
+      const message = index => ({
+        id: '00000000-0000-4000-8000-' + String(950 + index).padStart(12, '0'),
+        role: 'assistant', text: 'Synthetic post-clear ' + index, attachments: [],
+        turnId: 'synthetic-post-clear-turn-' + index,
+        createdAt: new Date(Date.parse('2026-10-26T12:00:00Z') + index * 60_000).toISOString(),
+      });
+      const initial = message(0);
+      const reply = message(1);
+      let readCursor = { createdAt: initial.createdAt, messageIds: [initial.id] };
+      let reads = 0;
+      globalThis.fetch = async path => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      let state = {
+        threadId: '00000000-0000-4000-8000-000000000991', turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true },
+        messages: [initial], hasEarlierMessages: false, hiddenMessageCount: 0, hiddenMessageIds: [],
+      };
+      const root = createRoot(document.getElementById('root'));
+      const render = () => act(async () => root.render(createElement(Chat, {
+        ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, visible: true,
+        readCursor,
+        onReadLatest: () => {
+          reads++;
+          const last = state.messages.at(-1);
+          if (last) readCursor = { createdAt: last.createdAt, messageIds: [last.id] };
+        },
+      })));
+      const wait = () => act(async () => new Promise(resolve => setTimeout(resolve, 30)));
+      try {
+        await render();
+        await wait();
+        const scroll = document.querySelector('.conversation-scroll');
+        Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 400 });
+        Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 200 });
+        const baselineReads = reads;
+
+        focused = false;
+        await act(async () => window.dispatchEvent(new Event('blur')));
+        await wait();
+
+        state = {
+          ...state,
+          messages: [],
+          hasEarlierMessages: false,
+          chatClearedAt: '2026-10-26T12:10:00.000000Z',
+        };
+        await render();
+        await wait();
+
+        state = { ...state, messages: [reply] };
+        await render();
+        await wait();
+
+        focused = true;
+        await act(async () => window.dispatchEvent(new Event('focus')));
+        await wait();
+
+        assert.ok(document.querySelector('[data-message-id="' + reply.id + '"]'));
+        assert.equal(
+          reads,
+          baselineReads,
+          'Expected a short reply after a remote clear while blurred to stay unread on refocus',
+        );
+
+        await act(async () => scroll.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+        await wait();
+        assert.ok(reads > baselineReads, 'Expected interaction after refocus to mark the post-clear reply read');
+        assert.equal(readCursor.messageIds[0], reply.id);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('chat keeps the reading position when a hidden-history reload adds older messages', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      document.hasFocus = () => true;
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const rows = () => Array.from(document.querySelectorAll('.conversation-scroll [data-message-id]'));
+      const box = top => ({ x: 0, y: top, left: 0, top, right: 100, bottom: top + 100, width: 100, height: 100 });
+      HTMLElement.prototype.getBoundingClientRect = function () {
+        const index = rows().indexOf(this);
+        if (index < 0) return box(0);
+        return box(index * 100 - document.querySelector('.conversation-scroll').scrollTop);
+      };
+      HTMLElement.prototype.getClientRects = function () { return [this.getBoundingClientRect()]; };
+      dom.window.Range.prototype.getBoundingClientRect = () => box(0);
+      dom.window.Range.prototype.getClientRects = () => [box(0)];
+      const message = index => ({
+        id: '00000000-0000-4000-8000-' + String(700 + index).padStart(12, '0'),
+        role: 'assistant', text: 'Synthetic history ' + index, attachments: [],
+        turnId: 'synthetic-history-turn-' + index,
+        createdAt: new Date(Date.parse('2026-10-26T12:00:00Z') + index * 60_000).toISOString(),
+      });
+      const latest = Array.from({ length: 10 }, (_, index) => message(index + 2));
+      const older = [message(0), message(1)];
+      const readCursor = { createdAt: latest[9].createdAt, messageIds: [latest[9].id] };
+      let reloads = 0;
+      globalThis.fetch = async path => {
+        if (path === '/api/apps') return Response.json([]);
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: true });
+        if (String(path).startsWith('/api/messages?')) {
+          reloads++;
+          return Response.json({ messages: older, hasMore: false });
+        }
+        throw new Error('Unexpected request: ' + path);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
+      let state = {
+        threadId: '00000000-0000-4000-8000-000000000790', turns: [], activity: [], tasks: [],
+        verificationRequests: [], configuration: { llmReady: true }, messages: latest,
+        hasEarlierMessages: true, hiddenMessageCount: 0, hiddenMessageIds: [],
+      };
+      const root = createRoot(document.getElementById('root'));
+      const render = () => act(async () => root.render(createElement(Chat, {
+        ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {}, visible: true,
+        readCursor,
+      })));
+      const wait = () => act(async () => new Promise(resolve => setTimeout(resolve, 30)));
+      const topRow = () => rows().find(row => row.getBoundingClientRect().bottom > 0)?.getAttribute('data-message-id');
+      try {
+        await render();
+        await wait();
+        const scroll = document.querySelector('.conversation-scroll');
+        Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 100 });
+        Object.defineProperty(scroll, 'scrollHeight', { configurable: true, get: () => rows().length * 100 });
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        assert.equal(rows().length, 10);
+        await act(async () => {
+          scroll.scrollTop = 300;
+          scroll.dispatchEvent(new Event('scroll'));
+        });
+        await wait();
+        assert.equal(topRow(), latest[3].id);
+
+        state = { ...state, messages: latest.filter(item => item !== latest[8]),
+          hiddenMessageCount: 2, hiddenMessageIds: [latest[8].id] };
+        await render();
+        for (let attempt = 0; attempt < 50 && rows().length < 11; attempt++) await wait();
+        assert.equal(reloads, 1);
+        assert.equal(rows().length, 11);
+        assert.equal(topRow(), latest[3].id);
+      } finally {
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('a stalled page read releases the queued refresh and cannot replace its result', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { mock } from 'node:test';
+      import { setImmediate } from 'node:timers/promises';
+      import { pageDataCache } from './src/web/lib/page-data-cache.ts';
+      globalThis.window = new EventTarget();
+      mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+      const reads = [];
+      globalThis.fetch = (_, { signal }) => new Promise(resolve => reads.push({ signal, resolve }));
+      const path = '/api/memory';
+      const snapshot = () => pageDataCache.getSnapshot(path);
+      const unsubscribe = pageDataCache.subscribe(path, () => {});
+      await setImmediate();
+      window.dispatchEvent(new Event('focus'));
+      pageDataCache.revalidateActive(path);
+      await setImmediate();
+      assert.equal(reads.length, 1);
+      mock.timers.tick(15_000);
+      await setImmediate();
+      assert.equal(reads[0].signal.aborted, true);
+      assert.equal(reads[0].signal.reason.name, 'TimeoutError');
+      assert.ok(snapshot().error);
+      assert.equal(snapshot().loading, false);
+      assert.equal(snapshot().refreshing, false);
+      mock.timers.tick(1);
+      await setImmediate();
+      assert.equal(reads.length, 2);
+      reads[1].resolve(Response.json({ notes: [] }));
+      await setImmediate();
+      reads[0].resolve(Response.json({ notes: [{ text: 'Stale synthetic note' }] }));
+      await setImmediate();
+      assert.deepEqual(snapshot().data, { notes: [] });
+      assert.equal(snapshot().error, '');
+      unsubscribe();
+      mock.timers.reset();
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('workspace shares reads on focus and rejects stale bot history across switches and resets', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      const { window } = dom;
+      Object.assign(globalThis, {
+        window, document: window.document, localStorage: window.localStorage,
+        IS_REACT_ACT_ENVIRONMENT: true, getComputedStyle: window.getComputedStyle.bind(window),
+        requestAnimationFrame: window.requestAnimationFrame.bind(window),
+        cancelAnimationFrame: window.cancelAnimationFrame.bind(window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser'])
+        globalThis[name] = window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: window.navigator });
+      globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      const bot = { id: '00000000-0000-4000-8000-000000000910', name: 'Synthetic helper', avatar: '', status: 'idle' };
+      const path = '/bot/' + bot.id;
+      const prefs = [];
+      const reads = [];
+      globalThis.fetch = async (url, {signal}) => {
+        if (url === '/api/preferences') return new Promise(resolve => prefs.push({ resolve, signal }));
+        if (url === '/api/bots/' + bot.id + '/messages')
+          return new Promise(resolve => reads.push({ resolve, signal }));
+        if (url === '/api/schedules' || url === '/api/apps') return Response.json([]);
+        if (url === '/api/trust' || url === '/api/speech') return Response.json({});
+        throw new Error('Unexpected request: ' + url);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { default: Workspace } = await import('./src/web/workspace.tsx');
+      await import('./src/web/pages/chat/index.tsx');
+      const root = createRoot(document.getElementById('root'));
+      const settled = [];
+      const open = (route, threadId = 'thread', owner = 'owner') => act(async () => {
+        root.render(createElement(Workspace, {
+          path: route, session: { user: { id: owner }, capabilities: {} },
+          account: { botsIntroSeen: true }, appState: {
+            state: { threadId, bots: [bot], turns: [], messages: [], tasks: [], activity: [],
+              configuration: { llmReady: true } },
+            connected: true, streams: {}, refresh: async () => {},
+            persistBotStreams: (_, messages) => settled.push(messages[0]?.id),
+          },
+        }));
+      });
+      const complete = (read, id) => act(async () => read.resolve(Response.json({
+        messages: [{ id, text: 'Synthetic reply', role: 'assistant', attachments: [],
+          turnId: null, createdAt: '2026-11-19T12:00:00Z' }], hasMore: false,
+      })));
+      const focus = () => act(async () => window.dispatchEvent(new Event('focus')));
+      try {
+        await open(path);
+        assert.equal(prefs.length, 1);
+        await act(async () => prefs[0].resolve(Response.json({})));
+        await focus();
+        assert.equal(prefs.length, 2);
+        await focus();
+        assert.equal(prefs.length, 2);
+        assert.equal(prefs[1].signal.aborted, false);
+        await act(async () => prefs[1].resolve(Response.json({})));
+        await open('/');
+        await open(path);
+        assert.equal(reads.length, 2);
+        assert.equal(reads[0].signal.aborted, true);
+        await complete(reads[1], 'current');
+        await complete(reads[0], 'late');
+        assert.deepEqual(settled, ['current']);
+        await open('/');
+        await open(path);
+        assert.ok(document.querySelector('[data-message-id="current"]'));
+        assert.equal(document.querySelector('[data-message-id="late"]'), null);
+        await open(path, 'reset');
+        assert.equal(reads[2].signal.aborted, true);
+        assert.equal(document.querySelector('[data-message-id="current"]'), null);
+        await complete(reads.at(-1), 'reset-reply');
+        await complete(reads[2], 'pre-reset');
+        assert.deepEqual(settled, ['current', 'reset-reply']);
+        assert.ok(document.querySelector('[data-message-id="reset-reply"]'));
+        await open(path, 'reset', 'another-owner');
+        assert.equal(document.querySelector('[data-message-id="reset-reply"]'), null);
+      } finally {
+        await act(async () => root.unmount());
+        window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('a bot message link opened before the bot history loads focuses the message once it arrives, even over a cached page', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<div id="root"></div>', {
+        url: 'https://nod.fixture.invalid', pretendToBeVisual: true,
+      });
+      const { window } = dom;
+      Object.assign(globalThis, {
+        window, document: window.document, localStorage: window.localStorage,
+        IS_REACT_ACT_ENVIRONMENT: true, getComputedStyle: window.getComputedStyle.bind(window),
+        requestAnimationFrame: window.requestAnimationFrame.bind(window),
+        cancelAnimationFrame: window.cancelAnimationFrame.bind(window),
+      });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement',
+        'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'PopStateEvent', 'DOMParser'])
+        globalThis[name] = window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: window.navigator });
+      globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      const focused = [];
+      HTMLElement.prototype.scrollIntoView = function () {
+        if (this.dataset.messageId) focused.push(this.dataset.messageId);
+      };
+      const bot = { id: '00000000-0000-4000-8000-000000000911', name: 'Synthetic helper', avatar: '', status: 'idle' };
+      const path = '/bot/' + bot.id;
+      const reads = [];
+      globalThis.fetch = async (url, {signal}) => {
+        if (url === '/api/bots/' + bot.id + '/messages')
+          return new Promise(resolve => reads.push({ resolve, signal }));
+        if (['/api/preferences', '/api/trust', '/api/speech', '/api/account/welcome'].includes(url))
+          return Response.json({});
+        if (url === '/api/schedules' || url === '/api/apps') return Response.json([]);
+        throw new Error('Unexpected request: ' + url);
+      };
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { default: Workspace } = await import('./src/web/workspace.tsx');
+      const { focusMessage } = await import('./src/web/lib/bots.ts');
+      await import('./src/web/pages/bot-chat.tsx');
+      const root = createRoot(document.getElementById('root'));
+      const open = (route) => act(async () => {
+        root.render(createElement(Workspace, {
+          path: route, session: { user: { id: 'owner' }, capabilities: {} },
+          account: { botsIntroSeen: true }, appState: {
+            state: { threadId: 'thread', bots: [bot], turns: [], messages: [], tasks: [], activity: [],
+              configuration: { llmReady: true } },
+            connected: true, streams: {}, refresh: async () => {}, persistBotStreams: () => {},
+          },
+        }));
+      });
+      const message = (id, minute) => ({ id, text: 'Synthetic reply ' + id, role: 'assistant',
+        attachments: [], turnId: null, createdAt: '2026-11-19T12:0' + minute + ':00Z' });
+      try {
+        await open('/');
+        await act(async () => focusMessage('linked', bot.id));
+        await open(path);
+        assert.equal(reads.length, 1);
+        await act(async () => new Promise((done) => setTimeout(done, 50)));
+        await act(async () => reads[0].resolve(Response.json({
+          messages: [message('linked', 0), message('latest', 1)], hasMore: false,
+        })));
+        await act(async () => new Promise((done) => setTimeout(done, 100)));
+        assert.ok(document.querySelector('[data-message-id="linked"]'));
+        assert.doesNotMatch(document.body.textContent, /Could not find that message/);
+        assert.deepEqual(focused, ['linked']);
+        focused.length = 0;
+        await open('/');
+        await act(async () => focusMessage('newer', bot.id));
+        await open(path);
+        assert.equal(reads.length, 2);
+        await act(async () => new Promise((done) => setTimeout(done, 50)));
+        assert.doesNotMatch(document.body.textContent, /Could not find that message/);
+        await act(async () => reads[1].resolve(Response.json({
+          messages: [message('linked', 0), message('latest', 1), message('newer', 2)], hasMore: false,
+        })));
+        await act(async () => new Promise((done) => setTimeout(done, 100)));
+        assert.doesNotMatch(document.body.textContent, /Could not find that message/);
+        assert.deepEqual(focused, ['newer']);
+      } finally {
+        await act(async () => root.unmount());
+        window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
   test('chat state reads make progress during refresh events and reject late replies after reset', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -9838,7 +11465,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const { createRoot } = await import('react-dom/client');
       const { sessionStore } = await import('./src/web/lib/session.ts');
       const { useAppState } = await import('./src/web/hooks/use-app-state.ts');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       await sessionStore.refresh();
       let app;
       function Screen() {
@@ -9996,7 +11623,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('chat shows pending sends and active work before a model step', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10033,7 +11660,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       const root = createRoot(document.getElementById('root'));
       let state = {
         threadId: 'synthetic-thread', turns: [], activity: [], tasks: [],
@@ -10069,6 +11696,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(document.querySelector('.thinking .sr-only')?.textContent, 'Working…');
         const stop = document.querySelector('[aria-label="Stop all work"]');
         assert.ok(stop && !stop.disabled);
+        await act(async () => new Promise(resolve => setTimeout(resolve, 1050)));
         await act(async () => stop.click());
         assert.equal(stops, 1);
         const quiet = new Date(Date.now() - 150_000).toISOString();
@@ -10184,7 +11812,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('analytics follow visible Settings sections, Apps tabs and the Scheduled page', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10232,7 +11860,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { AccountSettings } = await import('./src/web/components/account-settings.tsx');
+      const { AccountSettings } = await import('./src/web/pages/account-settings.tsx');
       const { Apps } = await import('./src/web/pages/apps.tsx');
       const { Scheduled } = await import('./src/web/pages/tasks.tsx');
       const { pageDataCache } = await import('./src/web/lib/page-data-cache.ts');
@@ -10242,9 +11870,11 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       setAnalyticsClient(client);
       const consent = enabled => configureAnalytics({ enabled, distinctId: 'synthetic-installation', environment: 'development' }, 'web');
       consent(true);
+      const retentionUpdates = [];
       const account = { user: { id: 'synthetic-owner', email: null, name: 'PRIVATE_OWNER', avatarUrl: null },
-        theme: 'system', usageData: true, saving: false, onSettings() {}, async onTheme() {},
-        async onUsageData() {}, async onTraces() {} };
+        theme: 'system', usageData: true, toolOutputRetentionDays: 0, saving: false, onSettings() {}, async onTheme() {},
+        async onUsageData() {}, async onTraces() {},
+        async onToolOutputRetention(days) { retentionUpdates.push(days); account.toolOutputRetentionDays = days; } };
       const root = createRoot(document.querySelector('#root'));
       const settle = async check => {
         for (let i = 0; i < 100 && !check(); i++)
@@ -10275,6 +11905,40 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await frames();
         assert.equal(settings().length, 8);
         assert.deepEqual([...document.querySelectorAll('.settings-category:not([hidden]) > h2')].map(heading => heading.textContent), ['Privacy & data']);
+        const retentionTrigger = document.querySelector('.settings-privacy [aria-label="Automatically delete tool outputs"]');
+        assert.ok(retentionTrigger, 'Expected Automatically delete tool outputs dropdown');
+        assert.match(retentionTrigger.textContent ?? '', /Never/);
+        await act(async () => retentionTrigger.click());
+        await frames();
+        const retentionOptions = [...document.querySelectorAll('[role="option"]')].map(el => el.textContent?.trim());
+        assert.deepEqual(retentionOptions, ['Never', 'After 7 days', 'After 30 days', 'After 90 days']);
+        const thirtyDays = [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.trim() === 'After 30 days');
+        assert.ok(thirtyDays);
+        await act(async () => thirtyDays.click());
+        await frames();
+        assert.deepEqual(retentionUpdates, []);
+        const confirmRetention = document.querySelector('[role="alertdialog"] .button-destructive');
+        assert.ok(confirmRetention, 'Expected a confirmation before deleting existing outputs');
+        await act(async () => confirmRetention.click());
+        await show('Privacy & data', true);
+        await frames();
+        assert.deepEqual(retentionUpdates, [30]);
+        await act(async () => document.querySelector('.settings-privacy [aria-label="Automatically delete tool outputs"]').click());
+        await frames();
+        await act(async () => [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.trim() === 'After 90 days').click());
+        await frames();
+        assert.deepEqual(retentionUpdates, [30, 90]);
+        await show('Privacy & data', true);
+        await act(async () => document.querySelector('.settings-privacy [aria-label="Automatically delete tool outputs"]').click());
+        await frames();
+        await act(async () => [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.trim() === 'After 30 days').click());
+        await frames();
+        assert.deepEqual(retentionUpdates, [30, 90]);
+        await act(async () => document.querySelector('[role="alertdialog"] .button-destructive').click());
+        await show('Privacy & data', true);
+        await frames();
+        assert.deepEqual(retentionUpdates, [30, 90, 30]);
+        assert.match(document.querySelector('.settings-privacy [aria-label="Automatically delete tool outputs"]')?.textContent ?? '', /After 30 days/);
         const beforeDisabled = sent.length;
         consent(false);
         await show('Models');
@@ -10324,7 +11988,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('a verified app connection opens chat only on request and keeps private details out of analytics', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10351,11 +12015,12 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const url = 'https://example.test/sign-in';
       const hash = await setupLinkHash(url);
       const attempt = 'A'.repeat(43);
-      let connected = false, statusReads = 0, failure;
+      let connected = false, statusReads = 0, failure, unavailable;
       const requests = [], captured = [], restarts = [];
       const app = { slug: 'gmail', name: privateName, status: 'disconnected', triggersEnabled: false, direct: true };
       globalThis.fetch = async (path, options = {}) => {
         requests.push([path, options.method ?? 'GET']);
+        if (path === '/api/apps' && unavailable) return Response.json(['first', 'second'].map(connectionId => ({ ...app, direct: false, connectionId, unavailable })));
         if (path === '/api/apps') return Response.json(connected ? [{ ...app, status: 'connected', connectionId: 'private-connection' }] : []);
         if (path === '/api/apps/catalog') return Response.json([app]);
         if (path === '/api/apps/gmail/connect') {
@@ -10441,6 +12106,16 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await settle(() => document.querySelector('[data-connect-service="gmail"]'));
         await act(async () => document.querySelector('[data-connect-service="gmail"]').click());
         await settle(() => document.body.textContent.includes(failure));
+        await act(async () => root.render(null));
+        pageDataCache.clear();
+        unavailable = 'Synthetic missing identity.';
+        await act(async () => root.render(createElement(Apps, { key: 'missing-identity', onAsk() {} })));
+        const tab = name => [...document.querySelectorAll('[role="tab"]')].find(item => item.textContent.startsWith(name));
+        await settle(() => tab('All')?.getAttribute('aria-selected') === 'true');
+        assert.equal(document.body.textContent.split(unavailable).length, 2);
+        await act(async () => tab('Connected').click());
+        await settle(() => tab('Connected').getAttribute('aria-selected') === 'true');
+        assert.equal(document.body.textContent.split(unavailable).length, 2);
       } finally { await act(async () => root.unmount()); dom.window.close(); }
     `,
     });
@@ -10448,7 +12123,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('the first idea cards offer only unconnected catalog apps that email the owner and finish their sign-in', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10466,7 +12141,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       window.open = () => ({ closed: false, location: { href: '' }, close() { this.closed = true; } });
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       const { setRequestAccount } = await import('./src/web/lib/api.ts');
       const { setupLinkHash } = await import('./src/web/lib/connection-url.ts');
       const { configureAnalytics, setAnalyticsClient } = await import('./src/web/lib/analytics.ts');
@@ -10548,7 +12223,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('Quiet hours follow the clock preference and preserve canonical values', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10585,7 +12260,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       };
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { AccountSettings } = await import('./src/web/components/account-settings.tsx');
+      const { AccountSettings } = await import('./src/web/pages/account-settings.tsx');
       const { pageDataCache } = await import('./src/web/lib/page-data-cache.ts');
       const root = createRoot(document.getElementById('root'));
       const account = { user: { id: 'synthetic-owner', email: null, name: 'Synthetic owner', avatarUrl: null },
@@ -10599,11 +12274,25 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await act(async () => element.click());
         await settle();
       };
-      const field = label => document.querySelector('[aria-label="' + label + '"]');
-      const period = label => document.querySelector('[aria-label^="' + label + ' period:"]');
-      const assertTime = (label, hour, meridiem) => {
-        assert.equal(field(label + ' hours')?.value, hour);
-        assert.equal(period(label)?.textContent.trim().toUpperCase(), meridiem);
+      const chooseClock = async label => {
+        await click(document.querySelector('[role="combobox"][aria-labelledby$="-clock"]'));
+        await click([...document.querySelectorAll('[role="option"]')]
+          .find(option => option.textContent.trim() === label));
+      };
+      const field = label => [...document.querySelectorAll('.account-quiet-times label')]
+        .find(item => item.textContent === label)?.control;
+      const time = label => field(label)?.value.replace(/\s+/g, ' ').toUpperCase();
+      const type = async (label, value, commit) => {
+        const input = field(label);
+        if (value !== undefined) await act(async () => {
+          Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+          input.dispatchEvent(new window.InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+        });
+        await act(async () => {
+          if (commit !== 'blur') input.dispatchEvent(new KeyboardEvent('keydown', { key: commit, bubbles: true, cancelable: true }));
+          else input.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }));
+        });
+        await settle();
       };
       const replacePreferences = async changes => {
         preferences = { ...preferences, ...changes };
@@ -10615,65 +12304,77 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await settle();
         assert.equal(document.querySelector('.settings-save-bar'), null);
       };
-      const step = async (input, key) => {
-        assert.ok(input);
-        await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', {
-          key, bubbles: true, cancelable: true,
-        })));
-        await settle();
-      };
       try {
         await act(async () => root.render(createElement(AccountSettings, {
           account, open: true, initialTab: 'General', openRequest: 0, onOpenChange() {},
         })));
         await settle();
         const preparation = () => [...document.querySelectorAll('[role="switch"]')]
-          .find(element => document.getElementById(element.getAttribute('aria-labelledby'))?.textContent === 'Automatic preparation');
+          .find(element => document.getElementById(element.getAttribute('aria-labelledby'))?.textContent === 'Proactive work');
         assert.equal(preparation().getAttribute('aria-checked'), 'false');
         await click(preparation());
         await save();
         assert.equal(preferences.proactivePaused, false);
         assert.equal(preparation().getAttribute('aria-checked'), 'true');
-        assert.equal(field('From hours')?.value, '22');
-        await click(button('12-hour'));
+        assert.equal(time('From'), '22:00');
+        await type('From', '21:35', 'Enter');
+        await save();
+        assert.equal(preferences.quietStart, '21:35');
+        await chooseClock('12-hour');
         assert.equal(preferences.hourCycle, 'h12');
-        assertTime('From', '10', 'PM');
-        assertTime('Until', '8', 'AM');
-        await click(period('From'));
+        assert.equal(time('From'), '9:35 PM');
+        assert.equal(time('Until'), '8:00 AM');
+        await type('From', '10', 'blur');
+        await type('Until', '12am', 'blur');
         await save();
-        assert.equal(preferences.quietStart, '10:00');
-        await replacePreferences({ quietStart: '00:00', quietEnd: '12:00' });
-        assertTime('From', '12', 'AM');
-        assertTime('Until', '12', 'PM');
-        await click(period('From'));
-        await click(period('Until'));
-        await save();
-        assert.equal(preferences.quietStart, '12:00');
+        assert.equal(preferences.quietStart, '22:00');
         assert.equal(preferences.quietEnd, '00:00');
-        await replacePreferences({ quietStart: '11:00', quietEnd: '23:00' });
-        await step(field('From hours'), 'ArrowUp');
-        await step(field('Until hours'), 'ArrowUp');
-        assertTime('From', '12', 'PM');
-        assertTime('Until', '12', 'AM');
+        await type('From', '25:00', 'blur');
+        await type('Until', 'later', 'Enter');
         await save();
-        assert.equal(preferences.quietStart, '12:00');
+        assert.equal(time('From'), '10:00 PM');
+        assert.equal(time('Until'), '12:00 AM');
+        assert.equal(preferences.quietStart, '22:00');
         assert.equal(preferences.quietEnd, '00:00');
-        await step(field('From hours'), 'ArrowDown');
-        await step(field('Until hours'), 'ArrowDown');
-        assertTime('From', '11', 'AM');
-        assertTime('Until', '11', 'PM');
+        const paste = async (label, value) => {
+          const event = new window.Event('paste', { bubbles: true, cancelable: true });
+          event.clipboardData = { getData: () => value };
+          await act(async () => field(label).dispatchEvent(event));
+          await save();
+        };
+        await paste('From', '08:30');
+        assert.equal(preferences.quietStart, '08:30');
+        await paste('From', '10:00 PM');
+        assert.equal(preferences.quietStart, '22:00');
+        await type('From', '9 PM', 'Escape');
+        assert.equal(time('From'), '10:00 PM');
+        await type('From', undefined, 'blur');
         await save();
-        assert.equal(preferences.quietStart, '11:00');
-        assert.equal(preferences.quietEnd, '23:00');
-        await click(button('24-hour'));
-        assert.equal(field('From hours')?.value, '11');
-        assert.equal(period('From'), null);
-        await click(button('Automatic'));
-        assert.equal(field('Until hours')?.value, '23');
-        assert.equal(period('Until'), null);
+        assert.equal(preferences.quietStart, '22:00');
+        const openTimes = () => click(field('From').parentElement.querySelector('button'));
+        await openTimes();
+        await click([...document.querySelectorAll('[role="option"]')]
+          .find(option => option.textContent.replace(/\s+/g, ' ').toUpperCase() === '6:15 AM'));
+        await save();
+        assert.equal(preferences.quietStart, '06:15');
+        await openTimes();
+        await type('From', undefined, 'ArrowDown');
+        const highlighted = document.getElementById(field('From').getAttribute('aria-activedescendant'));
+        assert.ok(highlighted);
+        const chosen = highlighted.textContent.replace(/\s+/g, ' ').toUpperCase();
+        assert.notEqual(chosen, '6:15 AM');
+        await type('From', undefined, 'Enter');
+        await save();
+        assert.equal(time('From'), chosen);
+        assert.notEqual(preferences.quietStart, '06:15');
+        await paste('From', '22:00');
+        await chooseClock('24-hour');
+        assert.equal(time('From'), '22:00');
+        await chooseClock('Automatic');
+        assert.equal(time('Until'), '00:00');
         await replacePreferences({ locale: 'en-US' });
-        assertTime('From', '11', 'AM');
-        assertTime('Until', '11', 'PM');
+        assert.equal(time('From'), '10:00 PM');
+        assert.equal(time('Until'), '12:00 AM');
       } finally {
         await act(async () => root.unmount());
         pageDataCache.clear();
@@ -10685,7 +12386,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('Settings keeps failed draft edits and restores the view after leaving', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10701,15 +12402,17 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
       });
       for (const name of ['Node', 'Element', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement',
-        'HTMLButtonElement', 'Event', 'CustomEvent', 'MutationObserver', 'NodeFilter', 'DocumentFragment'])
+        'HTMLButtonElement', 'Event', 'CustomEvent', 'PopStateEvent', 'MutationObserver', 'NodeFilter', 'DocumentFragment'])
         globalThis[name] = dom.window[name];
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
       window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
       window.HTMLElement.prototype.getClientRects = function() { return [{ top: 0, bottom: 40, left: 0, right: 640 }]; };
       window.HTMLElement.prototype.scrollTo = function() {};
+      document.head.innerHTML = '<style>.settings-scroll { overflow-y: auto; }</style>';
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { AccountSettings } = await import('./src/web/components/account-settings.tsx');
+      const { AccountSettings } = await import('./src/web/pages/account-settings.tsx');
+      const { navigate } = await import('./src/web/lib/navigation.ts');
       const { pageDataCache } = await import('./src/web/lib/page-data-cache.ts');
       let preferences = { quietHoursEnabled: true, quietStart: '22:00', quietEnd: '08:00',
         locale: 'en-GB', timeZone: 'Europe/Lisbon', hourCycle: 'h23', speechReply: 'auto', speechVoice: null };
@@ -10730,6 +12433,11 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         if (path === '/api/speech') return Response.json({ transcription: false, synthesis: false,
           voices: [], speechVoice: null, speechReply: 'auto' });
         if (path === '/api/memory') return Response.json(memory);
+        if (path === '/api/memory/notes' && method === 'POST') {
+          const note = { ...memory.notes[0], ...body, path: 'preferences/reviewed' };
+          memory = { ...memory, notes: [...memory.notes, note] };
+          return Response.json({ ...memory, path: note.path });
+        }
         if (path.startsWith('/api/memory/notes/') && method === 'PATCH') {
           if (failMemory) {
             failMemory = false;
@@ -10762,8 +12470,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await settle();
       };
       const editNote = async text => {
-        await click(document.querySelector('[aria-label="Note options"]'));
-        await click(button('Edit note'));
+        await click(button('Edit', document.querySelector('.memory-detail')));
         await input(document.querySelector('.memory-detail textarea'), text);
       };
       const save = () => click(button('Save changes', document.querySelector('.settings-save-bar')));
@@ -10774,17 +12481,19 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           onReplayOnboarding() { replays += 1; },
         })));
         await settle();
+        await click(button('Open', document.querySelector('.settings-memory')));
+        await click(document.querySelector('.memory-row'));
         await editNote('Synthetic first edit');
         failMemory = true;
         await save();
         assert.equal(memory.notes[0].text, 'Synthetic original note');
         assert.equal(document.querySelector('.memory-detail textarea').value, 'Synthetic first edit');
         assert.ok(document.querySelector('.settings-save-bar button:not(:disabled)'));
-        await click(button('Replay onboarding'));
+        await click(button('Replay'));
         await click(button('Keep editing', document.querySelector('.settings-review-dialog')));
         assert.equal(replays, 0);
         assert.equal(document.querySelector('.memory-detail textarea').value, 'Synthetic first edit');
-        await click(button('Replay onboarding'));
+        await click(button('Replay'));
         failMemory = true;
         await click(button('Save and continue', document.querySelector('.settings-review-dialog')));
         assert.equal(replays, 0);
@@ -10810,21 +12519,71 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         }));
         await act(async () => renderSettings());
         await settle();
-        await click([...document.querySelectorAll('.memory-stage')].find(item => item.textContent.startsWith('Learned')));
+        await click(document.querySelector('.memory-detail .memory-back'));
+        const scroll = document.querySelector('.settings-scroll');
+        const lastRow = () => [...document.querySelectorAll('.memory-row')].at(-1);
+        const traverse = async action => {
+          await act(async () => {
+            const popped = new Promise(resolve => window.addEventListener('popstate', resolve, { once: true }));
+            action();
+            await popped;
+          });
+          await settle();
+        };
+        const assertReturned = () => {
+          assert.equal(document.querySelector('.memory-detail'), null);
+          assert.equal(scroll.scrollTop, 400);
+          assert.equal(document.activeElement, lastRow());
+        };
+        scroll.scrollTop = 400;
+        await act(async () => scroll.dispatchEvent(new Event('scroll')));
+        for (const leave of [() => document.querySelector('.memory-detail .memory-back').click(),
+          () => window.history.back()]) {
+          await click(lastRow());
+          assert.equal(scroll.scrollTop, 0);
+          await traverse(leave);
+          assertReturned();
+          await traverse(() => window.history.forward());
+          assert.equal(document.querySelector('.memory-detail .memory-text').textContent, 'Source second note');
+          await traverse(() => window.history.back());
+          assertReturned();
+        }
+        const visit = async path => {
+          await act(async () => navigate(path));
+          await settle();
+        };
+        await click(lastRow());
+        const path = window.location.pathname;
+        await visit('/settings/general');
+        await visit(path);
+        await traverse(() => window.history.back());
+        assertReturned();
+        await traverse(() => window.history.back());
+        assert.equal(window.location.pathname, '/settings/general');
+        await traverse(() => window.history.back());
+        assert.equal(document.querySelector('.memory-detail .memory-text').textContent, 'Source second note');
+        await traverse(() => window.history.back());
+        assertReturned();
+        await click(lastRow());
+        await editNote('Synthetic edit before Back');
+        await traverse(() => window.history.back());
+        assert.equal(document.querySelector('.memory-detail textarea').value, 'Synthetic edit before Back');
+        await traverse(() => button('Discard', document.querySelector('.settings-review-dialog')).click());
+        assertReturned();
         await input(document.querySelector('.memory-search input'), 'Source');
         await click([...document.querySelectorAll('.memory-row')].at(-1));
-        await click(document.querySelector('.memory-provenance summary'));
-        assert.equal(document.querySelector('.memory-provenance').open, true);
         await click(button('View message'));
         assert.deepEqual(opened, ['synthetic-source-message']);
         assert.equal(document.querySelector('.memory-panel'), null);
         open = true;
+        const entered = window.history.length;
         await act(async () => renderSettings());
         await settle();
+        assert.equal(window.history.length, entered);
+        assert.equal(document.querySelector('.memory-detail .memory-text').textContent, 'Source second note');
+        await click(document.querySelector('.memory-detail .memory-back'));
         assert.equal(document.querySelector('.memory-search input').value, 'Source');
-        assert.ok(document.querySelector('.memory-stage[aria-pressed="true"]').textContent.startsWith('Learned'));
-        assert.ok(document.querySelector('.memory-row[aria-current="true"]').textContent.includes('Source second note'));
-        assert.equal(document.querySelector('.memory-provenance').open, true);
+        await click([...document.querySelectorAll('.memory-row')].at(-1));
         await click(button('View message'));
         assert.equal(open, false);
         activeAccount = { ...account, user: { ...account.user, id: 'another-owner' } };
@@ -10832,10 +12591,30 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         open = true;
         await act(async () => renderSettings());
         await settle();
-        assert.equal(document.querySelector('.memory-search input').value, '');
-        assert.ok(document.querySelector('.memory-stage[aria-pressed="true"]').textContent.startsWith('All'));
-        assert.equal(document.querySelector('.memory-provenance').open, false);
+        const notes = document.querySelector('.settings-memory');
+        assert.ok(!notes.querySelector('.memory-search'));
+        assert.ok(!notes.querySelector('.memory-detail'));
+        assert.ok(button('Open', notes));
         assert.ok(!JSON.stringify(localStorage).includes('Source'));
+        const archived = { area: 'preferences', path: 'preferences/legacy', text: 'Old preference',
+          archived: '2026-10-29T00:00:00Z', reason: 'superseded', recovery: 'copy', by: null, sources: [] };
+        memory = { ...memory, archive: [archived] };
+        await act(async () => pageDataCache.update('/api/memory', () => memory));
+        await click(button('Open', notes));
+        await click(document.querySelector('.memory-archive-link'));
+        await click(document.querySelector('.memory-row'));
+        const before = writes.length;
+        await click(button('Review copy'));
+        const draft = () => document.querySelector('.memory-dialog textarea');
+        assert.equal(draft().value, archived.text);
+        assert.ok(document.querySelector('.memory-dialog').textContent.includes(memory.notes[0].text));
+        await click(button('Cancel', document.querySelector('.memory-dialog')));
+        await click(button('Review copy'));
+        await input(draft(), 'Reviewed preference');
+        assert.equal(writes.length, before);
+        await click(button('Add note'));
+        assert.deepEqual(writes.slice(before), [{ path: '/api/memory/notes',
+          body: { area: archived.area, text: 'Reviewed preference' } }]);
       } finally {
         await act(async () => root.unmount());
         pageDataCache.clear();
@@ -10846,8 +12625,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
     assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
 
-  test('SearchPicker selects empty-string options with keyboard navigation and filtering', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+  test('Select picks empty-string and multiple options with keyboard navigation and filtering', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10865,9 +12644,9 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
       globalThis.IS_REACT_ACT_ENVIRONMENT = true;
       window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-      const { createElement, act } = await import('react');
+      const { createElement, act, useState } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { SearchPicker } = await import('./src/web/components/search-picker.tsx');
+      const { default: Select } = await import('./src/web/ui/select.tsx');
       const selected = [];
       const root = createRoot(document.getElementById('root'));
       const tick = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
@@ -10880,8 +12659,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
           } else trigger().click();
         });
         await tick();
-        const input = document.querySelector('[role="combobox"]');
-        assert.equal(document.activeElement, input);
+        const input = document.querySelector('input[aria-label="Search microphones"]');
+        assert.ok(document.activeElement === input);
         return input;
       };
       const key = (input, value) => act(async () => {
@@ -10893,11 +12672,11 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       });
       const activeOption = (input) => document.getElementById(input.getAttribute('aria-activedescendant'));
       try {
-        await act(async () => root.render(createElement(SearchPicker, {
+        await act(async () => root.render(createElement(Select, {
           value: 'mic-1',
-          onChange: (value) => selected.push(value),
+          onValueChange: (value) => selected.push(value),
           options: [{ value: '', label: 'System default' }, { value: 'mic-1', label: 'Studio microphone' }],
-          labels: { choose: 'Choose microphone', search: 'Search microphones', placeholder: 'Search', clear: 'Clear', list: 'Microphones', empty: 'No microphones' },
+          filter: 'microphones',
         })));
         let search = await open(true);
         await key(search, 'ArrowUp');
@@ -10905,8 +12684,8 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await key(search, 'Enter');
         await tick();
         assert.deepEqual(selected, ['']);
-        assert.equal(document.querySelector('[role="combobox"]'), null);
-        assert.equal(document.activeElement, trigger());
+        assert.equal(trigger().getAttribute('aria-expanded'), 'false');
+        assert.ok(document.activeElement === trigger());
         search = await open();
         await key(search, 'ArrowUp');
         assert.equal(activeOption(search)?.textContent, 'System default');
@@ -10926,12 +12705,38 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         assert.equal(search.getAttribute('aria-activedescendant'), null);
         await key(search, 'ArrowDown');
         await key(search, 'Enter');
-        assert.deepEqual(selected, ['', 'mic-1', '']);
-        assert.equal(document.activeElement, search);
         await key(search, 'Escape');
         await tick();
-        assert.equal(document.querySelector('[role="combobox"]'), null);
-        assert.equal(document.activeElement, trigger());
+        assert.deepEqual(selected, ['', 'mic-1', '']);
+        assert.equal(trigger().getAttribute('aria-expanded'), 'false');
+        assert.ok(document.activeElement === trigger());
+        const changes = [];
+        const Multiple = () => {
+          const [value, setValue] = useState(['mic-1', 'mic-2']);
+          return createElement(Select, {
+            multiple: true,
+            'aria-label': 'Microphones',
+            value,
+            onValueChange: (next) => { changes.push(next); setValue(next); },
+            options: ['Studio', 'Desk', 'Travel'].map((label, index) => ({ value: 'mic-' + (index + 1), label })),
+            filter: 'microphones',
+          });
+        };
+        await act(async () => root.render(createElement(Multiple, { key: 'multiple' })));
+        search = await open(true);
+        await input(search, 'Travel');
+        await key(search, 'Enter');
+        await tick();
+        assert.deepEqual(changes, [['mic-1', 'mic-2', 'mic-3']]);
+        assert.equal(trigger().getAttribute('aria-expanded'), 'true');
+        await input(search, 'Studio');
+        await key(search, 'Enter');
+        await tick();
+        assert.deepEqual(changes.at(-1), ['mic-2', 'mic-3']);
+        await key(search, 'Escape');
+        await tick();
+        assert.equal(trigger().getAttribute('aria-expanded'), 'false');
+        assert.ok(document.activeElement === trigger());
       } finally {
         await act(async () => root.unmount());
         dom.window.close();
@@ -10942,7 +12747,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('shared controls retain disabled explanations', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -10973,7 +12778,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       globalThis.fetch = async path => { throw new Error('Unexpected request: ' + path); };
       const { createElement: h, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
-      const { Button } = await import('./src/web/components/ui.tsx');
+      const { Button } = await import('./src/web/ui/button.tsx');
       const root = createRoot(document.querySelector('#root'));
       const render = content => act(async () => root.render(content));
       const key = (node, key) => act(async () => node.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
@@ -10982,17 +12787,16 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         let clicked = 0;
         await render(h(Button, { disabled: true, title: 'A spending limit pauses control', onClick() { clicked++; } }, 'Return to Nod'));
         const button = document.querySelector('button');
-        assert.equal(button.disabled, true);
-        const target = document.querySelector('.tooltip-disabled-trigger');
-        assert.equal(target.tabIndex, 0);
-        await act(async () => target.focus());
+        assert.equal(button.getAttribute('aria-disabled'), 'true');
+        await act(async () => button.focus());
+        assert.equal(document.activeElement, button);
         await tick();
         const explanation = document.querySelector('[role="tooltip"]');
         assert.ok(explanation);
-        assert.equal(target.getAttribute('aria-describedby'), explanation.id);
+        assert.equal(button.getAttribute('aria-describedby'), explanation.id);
         await act(async () => button.click());
         assert.equal(clicked, 0);
-        await key(target, 'Escape');
+        await key(button, 'Escape');
         assert.equal(document.querySelector('[role="tooltip"]'), null);
       } finally {
         await act(async () => root.unmount());
@@ -11004,7 +12808,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('navigation guards restore raw app history entries before leaving unsaved settings', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -11057,7 +12861,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
 
   test('mention parser, serializer and renderer preserve invariants across fuzzed documents', async () => {
     const fuzzSeed = Number(process.env.MENTION_FUZZ_SEED ?? 0x5eed2365) >>> 0;
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 120_000,
       env: { ...process.env, MENTION_FUZZ_SEED: String(fuzzSeed) },
       input: String.raw`
@@ -11093,11 +12897,11 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
       const { Editor } = await import('@tiptap/core');
-      const { createComposerExtensions } = await import('./src/web/lib/composer-editor.ts');
-      const { composerMarkdown, composerDisplayMarkdown } = await import('./src/web/lib/composer-markdown.ts');
+      const { createComposerExtensions } = await import('./src/web/components/composer/editor.ts');
+      const { composerMarkdown, composerDisplayMarkdown } = await import('./src/web/components/composer/markdown.ts');
       const { resolveMentions } = await import('./src/shared/bot-mentions.ts');
       const { ChatBots } = await import('./src/web/lib/bots.ts');
-      const { MessageBubble } = await import('./src/web/components/message.tsx');
+      const { MessageBubble } = await import('./src/web/components/message/index.tsx');
       const seed = Number(process.env.MENTION_FUZZ_SEED ?? 0x5eed2365) >>> 0;
       function mulberry32(a) {
         return () => {
@@ -11310,7 +13114,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('composer and MentionPicker handle lazy mount, Unicode queries, IME, URL paste and draft recovery', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -11353,12 +13157,12 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const { createRoot } = await import('react-dom/client');
       const { Editor } = await import('@tiptap/core');
       const { EditorContent } = await import('@tiptap/react');
-      const { createComposerExtensions } = await import('./src/web/lib/composer-editor.ts');
-      const { composerMarkdown, composerDisplayMarkdown } = await import('./src/web/lib/composer-markdown.ts');
+      const { createComposerExtensions } = await import('./src/web/components/composer/editor.ts');
+      const { composerMarkdown, composerDisplayMarkdown } = await import('./src/web/components/composer/markdown.ts');
       const { resolveMentions } = await import('./src/shared/bot-mentions.ts');
       const { ChatBots } = await import('./src/web/lib/bots.ts');
-      const { MessageBubble } = await import('./src/web/components/message.tsx');
-      const { Composer } = await import('./src/web/components/composer.tsx');
+      const { MessageBubble } = await import('./src/web/components/message/index.tsx');
+      const { Composer } = await import('./src/web/components/composer/index.tsx');
       const scout = { id: crypto.randomUUID(), name: 'Scout', job: 'Research', avatar: '' };
       const penny = { id: crypto.randomUUID(), name: 'Penny', job: 'Finance', avatar: '' };
       const izmir = { id: crypto.randomUUID(), name: 'İzmir', job: 'Travel', avatar: '' };
@@ -11376,7 +13180,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         extensions: createComposerExtensions({ submit() {}, upload() {} }),
       });
       const LazyMentionPicker = lazy(() =>
-        import('./src/web/components/bot-mentions.tsx').then((m) => ({ default: m.MentionPicker })),
+        import('./src/web/components/composer/bot-mentions.tsx').then((m) => ({ default: m.MentionPicker })),
       );
       try {
         await act(async () => root.render(createElement(EditorContent, { editor })));
@@ -11617,7 +13421,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
   });
 
   test('Chat delegated TaskChip lifecycle, optimistic mention sends and lazy Suspense boundaries stay consistent', async () => {
-    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+    const result = await runProcess(process.execPath, componentProcess, {
       timeoutMs: 60_000,
       input: String.raw`
       import assert from 'node:assert/strict';
@@ -11671,7 +13475,7 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       const { createElement, act } = await import('react');
       const { createRoot } = await import('react-dom/client');
       const { ChatBots } = await import('./src/web/lib/bots.ts');
-      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { Chat } = await import('./src/web/pages/chat/index.tsx');
       const root = createRoot(document.getElementById('root'));
       const toolbar = document.getElementById('toolbar');
       const scout = { id: crypto.randomUUID(), name: 'Scout', job: 'Research', avatar: '' };
@@ -11763,6 +13567,17 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
         await renderChat();
         chip = delegatedChip();
         assert.equal(chip.getAttribute('data-status'), 'needs_you');
+        await act(async () => chip.click());
+        assert.deepEqual(openedTasks, [{ taskId: 'delegated-task' }]);
+        assert.deepEqual(focused, []);
+
+        openedTasks.length = 0;
+        state = {
+          ...state,
+          tasks: [delegatedTask({ status: 'needs_you', questionMessageId: 'q-1', browserHandoff: true }), parentTask],
+        };
+        await renderChat();
+        chip = delegatedChip();
         await act(async () => chip.click());
         assert.deepEqual(focused, [{ messageId: 'q-1', botId: scout.id }]);
         assert.deepEqual(openedTasks, []);
@@ -11918,6 +13733,301 @@ describe('interface components', { concurrency: interfaceLanes }, () => {
       } finally {
         process.off('uncaughtException', onError);
         process.off('unhandledRejection', onError);
+        await act(async () => root.unmount());
+        dom.window.close();
+      }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
+  });
+
+  test('TaskNeedsYou answers delegated questions, approvals and choices inline with explicit botId', async () => {
+    const result = await runProcess(process.execPath, componentProcess, {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+        url: 'https://nod.fixture.invalid/', pretendToBeVisual: true,
+      });
+      Object.assign(globalThis, {
+        window: dom.window, document: dom.window.document,
+        IS_REACT_ACT_ENVIRONMENT: true, localStorage: dom.window.localStorage,
+        getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+        cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+        HTMLElement: dom.window.HTMLElement, SVGElement: dom.window.SVGElement,
+        Element: dom.window.Element, Node: dom.window.Node,
+        Event: dom.window.Event, CustomEvent: dom.window.CustomEvent,
+        KeyboardEvent: dom.window.KeyboardEvent, MouseEvent: dom.window.MouseEvent,
+      });
+      Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { TaskNeedsYou } = await import('./src/web/components/task-reply.tsx');
+      const { TaskCard } = await import('./src/web/pages/tasks.tsx');
+
+      const scoutId = '11111111-1111-4111-8111-111111111111';
+      let currentMessage = null;
+      let nextPostError = null;
+      const requests = [];
+      globalThis.fetch = async (url, init = {}) => {
+        const href = String(url);
+        const method = init.method ?? 'GET';
+        const body = init.body ? JSON.parse(String(init.body)) : undefined;
+        requests.push({ method, href, body });
+        if (href.startsWith('/api/messages/around/')) return Response.json(currentMessage ? [currentMessage] : []);
+        if (href === '/api/tasks') return Response.json([]);
+        if (href === '/api/messages' && method === 'POST') {
+          if (nextPostError) {
+            const failure = nextPostError;
+            nextPostError = null;
+            return Response.json(failure.body, { status: failure.status });
+          }
+          return Response.json({ messageId: body.clientMessageId, turnId: 'turn-1' });
+        }
+        if (href.startsWith('/api/interactions/') && href.endsWith('/select')) return Response.json({ ok: true });
+        if (href.startsWith('/api/interactions/') && href.endsWith('/dismiss')) return Response.json({ ok: true });
+        if (href.startsWith('/api/messages/') && href.endsWith('/dismiss')) return Response.json({ ok: true });
+        return Response.json({});
+      };
+
+      const root = createRoot(document.getElementById('root'));
+      const settle = async (check) => {
+        for (let i = 0; i < 80 && !check(); i++)
+          await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
+        assert.ok(check(), 'Expected TaskNeedsYou state to settle');
+      };
+
+      try {
+        let answered = 0;
+        const baseTask = (overrides = {}) => ({
+          id: 'task-1',
+          botId: scoutId,
+          messageId: 'm-start',
+          title: 'Book flights',
+          status: 'needs_you',
+          question: 'Which dates work best?',
+          questionMessageId: 'q-text',
+          waitingFor: [],
+          createdAt: '2026-10-26T12:00:00Z',
+          delegation: { parentId: 'parent-1', messageId: 'm-main', name: 'Scout' },
+          ...overrides,
+        });
+
+        currentMessage = {
+          id: 'q-text', role: 'assistant', text: 'Which dates work best?', attachments: [], createdAt: '2026-10-26T12:00:00Z',
+        };
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask(),
+          onAnswered: () => { answered += 1; },
+        })));
+        await settle(() => document.querySelector('textarea.task-reply-input'));
+        assert.ok(requests.some((r) => r.href === '/api/messages/around/q-text?limit=1&botId=' + scoutId));
+        const textarea = document.querySelector('textarea.task-reply-input');
+        const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set;
+        await act(async () => {
+          setter.call(textarea, 'June 10 to June 14');
+          textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        });
+        nextPostError = { status: 503, body: { error: 'Temporary network failure' } };
+        await act(async () => {
+          document.querySelector('form.task-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        });
+        await settle(() => document.body.textContent.includes('Temporary network failure'));
+        assert.equal(answered, 0);
+        assert.equal(textarea.value, 'June 10 to June 14', 'Failed plain reply must retain draft for retry');
+        await act(async () => {
+          document.querySelector('form.task-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        });
+        await settle(() => answered === 1);
+        const textPosts = requests.filter((r) => r.method === 'POST' && r.href === '/api/messages');
+        assert.equal(textPosts.length, 2);
+        assert.equal(
+          textPosts[1].body.clientMessageId,
+          textPosts[0].body.clientMessageId,
+          'Retrying an unchanged plain reply must reuse clientMessageId',
+        );
+        assert.equal(textPosts[1].body.text, 'June 10 to June 14');
+        assert.equal(textPosts[1].body.botId, scoutId);
+        assert.equal(textPosts[1].body.replyToMessageId, 'q-text');
+        assert.equal(textPosts[1].body.approvalAnswer, undefined);
+
+        requests.length = 0;
+        currentMessage = {
+          id: 'q-approval',
+          role: 'assistant',
+          text: 'Send email to airline?',
+          attachments: [],
+          createdAt: '2026-10-26T12:01:00Z',
+          approval: {
+            id: '22222222-2222-4222-8222-222222222222',
+            title: 'Send email',
+            state: 'pending',
+            app: 'Gmail',
+            fields: [{ label: 'To', value: 'support@airline.test' }],
+          },
+        };
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask({ questionMessageId: 'q-approval', question: 'Send email to airline?' }),
+          onAnswered: () => { answered += 1; },
+        })));
+        await settle(() => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Send'));
+        assert.equal(document.querySelector('textarea.task-reply-input'), null, 'Approvals must not render a free-text reply box');
+        const confirmBtn = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Send');
+        await act(async () => confirmBtn.click());
+        await settle(() => answered === 2);
+        const approvalPost = requests.find((r) => r.method === 'POST' && r.href === '/api/messages');
+        assert.equal(approvalPost.body.botId, scoutId);
+        assert.equal(approvalPost.body.replyToMessageId, 'q-approval');
+        assert.deepEqual(approvalPost.body.approvalAnswer, {
+          approvalId: '22222222-2222-4222-8222-222222222222',
+          approved: true,
+        });
+
+        requests.length = 0;
+        currentMessage = {
+          id: 'q-approval-gone',
+          role: 'assistant',
+          text: 'Send another email?',
+          attachments: [],
+          createdAt: '2026-10-26T12:01:30Z',
+          approval: {
+            id: '33333333-3333-4333-8333-333333333333',
+            title: 'Send email',
+            state: 'pending',
+            app: 'Gmail',
+            fields: [{ label: 'To', value: 'ops@airline.test' }],
+          },
+        };
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask({ questionMessageId: 'q-approval-gone', question: 'Send another email?' }),
+          onAnswered: () => { answered += 1; },
+        })));
+        await settle(() => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Send'));
+        nextPostError = { status: 409, body: { code: 'question_unavailable', error: 'Already answered' } };
+        const staleConfirm = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Send');
+        await act(async () => staleConfirm.click());
+        await settle(() => requests.some((r) => r.method === 'POST' && r.href === '/api/messages'));
+        assert.equal(answered, 2, 'Unavailable approval must not call onAnswered');
+
+        requests.length = 0;
+        currentMessage = {
+          id: 'q-choice',
+          role: 'assistant',
+          text: 'Pick a cabin class',
+          attachments: [],
+          createdAt: '2026-10-26T12:02:00Z',
+          answerChoicesPending: true,
+          answerChoices: {
+            multiple: false,
+            options: [
+              { id: 'opt-eco', label: 'Economy' },
+              { id: 'opt-biz', label: 'Business' },
+            ],
+          },
+          interaction: { id: 'int-1', status: 'open', selectedOptionIds: null, validUntil: null },
+        };
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask({ questionMessageId: 'q-choice', question: 'Pick a cabin class' }),
+          onAnswered: () => { answered += 1; },
+        })));
+        await settle(() => [...document.querySelectorAll('button')].some((b) => b.textContent.includes('Business')));
+        const bizBtn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Business'));
+        await act(async () => bizBtn.click());
+        await settle(() => answered === 3);
+        const selectPost = requests.find((r) => r.method === 'POST' && r.href === '/api/interactions/int-1/select');
+        assert.deepEqual(selectPost.body, { optionIds: ['opt-biz'] });
+
+        requests.length = 0;
+        currentMessage = {
+          id: 'q-choice-custom',
+          role: 'assistant',
+          text: 'Pick a seat preference',
+          attachments: [],
+          createdAt: '2026-10-26T12:02:30Z',
+          answerChoicesPending: true,
+          answerChoices: {
+            multiple: false,
+            options: [{ id: 'opt-win', label: 'Window' }],
+          },
+        };
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask({ questionMessageId: 'q-choice-custom', question: 'Pick a seat preference' }),
+          onAnswered: () => { answered += 1; },
+        })));
+        await settle(() => document.querySelector('input.answer-choices-write'));
+        const inputSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set;
+        const customInput = document.querySelector('input.answer-choices-write');
+        await act(async () => {
+          inputSetter.call(customInput, 'Exit row aisle');
+          customInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        });
+        await settle(() => document.querySelector('button.answer-choices-done'));
+        await act(async () => document.querySelector('button.answer-choices-done').click());
+        await settle(() => answered === 4);
+        const customPost = requests.find((r) => r.method === 'POST' && r.href === '/api/messages');
+        assert.equal(customPost.body.text, 'Exit row aisle');
+        assert.equal(customPost.body.botId, scoutId);
+        assert.equal(customPost.body.replyToMessageId, 'q-choice-custom');
+        assert.deepEqual(customPost.body.questionAnswer, { custom: true });
+
+        requests.length = 0;
+        currentMessage = {
+          id: 'q-choice-dismiss',
+          role: 'assistant',
+          text: 'Pick a meal',
+          attachments: [],
+          createdAt: '2026-10-26T12:02:45Z',
+          answerChoicesPending: true,
+          answerChoices: {
+            multiple: false,
+            options: [{ id: 'opt-veg', label: 'Vegetarian' }],
+          },
+          interaction: { id: 'int-2', status: 'open', selectedOptionIds: null, validUntil: null },
+        };
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask({ questionMessageId: 'q-choice-dismiss', question: 'Pick a meal' }),
+          onAnswered: () => { answered += 1; },
+        })));
+        await settle(() => document.querySelector('button.choice-card-skip'));
+        await act(async () => document.querySelector('button.choice-card-skip').click());
+        await settle(() => answered === 5);
+        assert.ok(requests.some((r) => r.method === 'POST' && r.href === '/api/interactions/int-2/dismiss'));
+
+        requests.length = 0;
+        await act(async () => root.render(createElement(TaskNeedsYou, {
+          task: baseTask({ questionMessageId: 'q-handoff', browserHandoff: true, question: 'Sign in on the browser' }),
+          onAnswered: () => { answered += 1; },
+        })));
+        assert.equal(document.querySelector('textarea.task-reply-input'), null);
+        assert.equal(requests.length, 0);
+
+        requests.length = 0;
+        currentMessage = {
+          id: 'q-collapsed', role: 'assistant', text: 'Need confirmation?', attachments: [], createdAt: '2026-10-26T12:03:00Z',
+        };
+        await act(async () => root.render(createElement(TaskCard, {
+          task: baseTask({ id: 'task-collapsed', questionMessageId: 'q-collapsed', question: 'Need confirmation?' }),
+        })));
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 40)));
+        assert.equal(
+          requests.filter((r) => r.href.startsWith('/api/messages/around/')).length,
+          0,
+          'Collapsed TaskCard must not fetch message history',
+        );
+        const toggleBtn = document.querySelector('button.task-preview-head');
+        await act(async () => toggleBtn.click());
+        await settle(() => requests.some((r) => r.href === '/api/messages/around/q-collapsed?limit=1&botId=' + scoutId));
+        await act(async () => toggleBtn.click());
+        await act(async () => toggleBtn.click());
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 40)));
+        assert.equal(
+          requests.filter((r) => r.href.startsWith('/api/messages/around/')).length,
+          1,
+          'Re-expanding TaskCard must not refetch the same question',
+        );
+      } finally {
         await act(async () => root.unmount());
         dom.window.close();
       }

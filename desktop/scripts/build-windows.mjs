@@ -1,13 +1,13 @@
 import { copyEngineSource } from './engine-source.mjs';
-import { cp, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
+import { installedFiles } from '../main/installed-files.mjs';
 import { assetHash } from '../runtime/assets.mjs';
-import { missingWindowsDatabaseFiles } from '../runtime/database.mjs';
-import { copyBundleSource, copyEngineDependencies } from './engine-dependencies.mjs';
+import { copyAppSource, copyEngineDependencies } from './engine-dependencies.mjs';
 import { buildDesktopUI } from './build-ui.mjs';
-import { copyPostgres, copyWindowsRuntime } from './postgres-binaries.mjs';
+import { copyPostgres, copyWindowsRuntime, missingWindowsLibraries } from './postgres-binaries.mjs';
 import { copyAgentDesktop, desktopBuildOptions, hardenElectron, run } from './release-tools.mjs';
 import { signWindowsFiles, windowsCodeFiles } from './windows-signing.mjs';
 import { checkRelease } from '../../.github/scripts/prepare-desktop-release.mjs';
@@ -53,14 +53,21 @@ await copyEngineSource({ root, target: engine, platform: 'win32' });
 await copyEngineDependencies({ root, target: engine, platform: 'win32', arch: 'x64' });
 await copyPostgres({ target: engine, platform: 'win32', arch: 'x64' });
 const visualRuntime = await copyWindowsRuntime(engine);
-const missingPostgresFiles = await missingWindowsDatabaseFiles(join(engine, 'postgres/bin'));
-if (missingPostgresFiles.length)
+const system = await readdir(join(process.env.SystemRoot || 'C:\\Windows', 'System32'));
+const missingLibraries = await missingWindowsLibraries(
+  join(engine, 'postgres/bin'),
+  new Set(
+    system
+      .map((name) => name.toLowerCase())
+      .filter((name) => !/^(?:vcruntime|msvcp|concrt|vccorlib|vcomp)\d/.test(name)),
+  ),
+);
+if (missingLibraries.length)
   throw new Error(
-    `The Windows build is missing required PostgreSQL files: ${missingPostgresFiles.join(', ')}.`,
+    `The Windows build is missing libraries that PostgreSQL loads: ${missingLibraries.join(', ')}.`,
   );
 console.log('Windows engine files prepared.');
-for (const path of ['main', 'preload'])
-  await copyBundleSource(join(root, 'desktop', path), join(source, path));
+await copyAppSource(root, source);
 await buildDesktopUI(join(source, 'ui'));
 const runtime = join(engine, 'windows-runtime');
 await mkdir(join(runtime, 'bin'), { recursive: true });
@@ -114,12 +121,14 @@ await cp(visualRuntime, application, { recursive: true });
 await hardenElectron(join(application, 'nod.exe'));
 await copyAgentDesktop(application, 'win32', 'x64');
 if (signed) await signWindowsFiles(await windowsCodeFiles(application));
-const installedRuntime = join(application, 'resources/engine/windows-runtime');
-manifest.transport = {
-  file: 'bin/docker.exe',
-  sha256: await assetHash(join(installedRuntime, 'bin/docker.exe')),
-};
-await writeFile(join(installedRuntime, 'manifest.json'), JSON.stringify(manifest, null, 2));
+await writeFile(
+  join(application, 'resources/engine/windows-runtime/manifest.json'),
+  JSON.stringify(manifest, null, 2),
+);
+await writeFile(
+  join(application, 'resources/files.json'),
+  JSON.stringify(await installedFiles(application)),
+);
 await cp(join(assets, 'guest.tar.gz'), join(output, 'nod-Runtime-win32-x64.tar.gz'));
 const installer = join(output, 'nod-Setup-x64.exe');
 const nsis =

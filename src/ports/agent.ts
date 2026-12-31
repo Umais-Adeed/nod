@@ -52,6 +52,7 @@ export interface BrowserStep {
   step: BrowserAction | { action: 'upload'; selector: string; path: string };
   page: BrowserPage;
   typed: string[];
+  typedEarlier: Array<{ address: string; text: string }>;
   subagent: boolean;
 }
 
@@ -76,6 +77,12 @@ export interface ConnectedMcpServer {
   instructions?: string;
   tools: DiscoveredTool[];
 }
+
+export type IntegrationAdmission = (
+  asks: boolean,
+  read?: boolean,
+  effectiveAction?: string,
+) => Promise<void>;
 
 export interface RuntimeContext {
   proactivity?: {
@@ -112,6 +119,7 @@ export interface RuntimeContext {
   resumed?: boolean;
   contextRestart?: string;
   prompt: string;
+  promptFrom?: 'owner';
   audioCaption?: string;
   background?: boolean;
   scheduledRun?: boolean;
@@ -125,6 +133,7 @@ export interface RuntimeContext {
   locale?: string;
   hourCycle?: 'auto' | 'h12' | 'h23';
   notificationRule?: string;
+  proactivePaused?: boolean;
   rules?: string;
   quietHours?: boolean;
   account?: RuntimeAccount;
@@ -270,8 +279,9 @@ export interface RuntimeContext {
     action: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-    admit?: (asks: boolean, read?: boolean) => Promise<void>,
+    admit?: IntegrationAdmission,
     nested?: boolean,
+    onReadResult?: (succeeded: boolean) => void,
   ): Promise<unknown>;
 
   manage(
@@ -303,6 +313,8 @@ export interface RuntimeContext {
 export interface RuntimeResult {
   status: 'succeeded' | 'failed' | 'waiting_credentials' | 'waiting_user';
   error?: string;
+  failure?: 'connection_service' | 'no_message' | 'unknown';
+  cause?: unknown;
   waitingFor?: 'question' | 'approval' | 'credentials';
   message?: string;
   replyToMessageId?: string | null;
@@ -334,9 +346,13 @@ export interface AgentToolMetadata {
   deferred?: { namespace: string; description: string; guide?: string };
 }
 export interface AgentTool extends AgentToolMetadata {
+  shared?: boolean;
   parallel?: boolean;
   early?: boolean;
-  execute(args: Record<string, unknown>, options?: { nested?: boolean }): Promise<AgentToolResult>;
+  execute(
+    args: Record<string, unknown>,
+    options?: { nested?: boolean; fitsOutput?: (text: string) => boolean },
+  ): Promise<AgentToolResult>;
 }
 export interface SkillLibrary {
   catalog: Array<{ name: string; description: string }>;
