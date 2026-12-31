@@ -19,7 +19,17 @@ import pg from 'pg';
 import { createKeychainKeyStore } from '../src/providers/keychain/key-store.ts';
 import { createFilesystemKeyStore } from '../src/providers/filesystem/key-store.ts';
 import { openCredential, sealCredential } from '../src/server/vault.ts';
-import { chmod, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProductAnalytics } from '../src/ports/analytics.ts';
@@ -32,7 +42,7 @@ import {
 } from '../src/providers/decisions.ts';
 import { createMailCheck } from '../src/server/mail-check.ts';
 import { privateEmailResult } from '../src/server/integration-result.ts';
-import { withFailureLog } from '../src/ports/failure-log.ts';
+import { logFailure, testFailureLog, withFailureLog } from '../src/server/failure-log.ts';
 import type { DecisionQuestion } from '../src/ports/decisions.ts';
 import { createModelTraces } from '../src/server/traces.ts';
 import type { ModelTrace } from '../src/ports/traces.ts';
@@ -1547,10 +1557,13 @@ test('pure decision checks bind the evaluated model, preserve target checks and 
   probabilities = { permission: 0.93 };
   assert.equal(await allowed(), undefined);
   Object.assign(input, { standingInstruction: 'Set the monthly limit to EUR 100.' });
-  source = 'standing';
+  source = 'ask';
   probabilities = { preparation: 0.99 };
   input.action.name = 'NOD_limits_update';
   assert.equal(await allowed(), undefined);
+  assert.equal(offered.includes('standing'), false);
+  source = 'standing';
+  await assert.rejects(allowed(), { code: 'decision_validation' });
   source = 'message:0';
   input.action.name = 'send_email';
   probabilities = {};
@@ -2535,6 +2548,23 @@ describe('account routes', () => {
     });
     assert.ok(reopened.statusCode >= 400);
     assert.equal(f.record().onboardingCompleted, true);
+  });
+
+  test('test copies retain the failure location without logging credentials or context', (t) => {
+    const logged = t.mock.method(console, 'error', () => {});
+    const key = 'synthetic-local-credential-1234';
+    const message = `Cannot start the fixture: ${key} (Bearer synthetic-token-56789)`;
+    const fail = () => logFailure('setup_failed', new Error(message), { value: 'private-context' });
+    fail();
+    assert.doesNotMatch(
+      JSON.stringify(logged.mock.calls[0]!.arguments),
+      /fixture|synthetic|private/,
+    );
+    withFailureLog(testFailureLog([key]), fail);
+    const written = JSON.stringify(logged.mock.calls.map((call) => call.arguments));
+    assert.match(written, /Cannot start the fixture/);
+    assert.match(written, /accounts.test.ts/);
+    assert.doesNotMatch(written, /synthetic|private-context/);
   });
 
   test('setup failures keep their reason without secrets and are logged', async (t) => {
@@ -3774,6 +3804,19 @@ describe('keychain', () => {
 });
 
 describe('filesystem Vault key', { skip: process.platform === 'win32' }, () => {
+  test('a file error keeps its code and hides the path', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'nod-vault-key-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, 'vault'), { mode: 0o700 });
+    await symlink(join(root, 'elsewhere'), join(root, 'vault', 'master-key'));
+    const store = createFilesystemKeyStore({ dataRoot: root, canCreate: async () => true });
+    await assert.rejects(store.getKey(), (error: Error) => {
+      assert.match(error.message, /Vault key.*ELOOP/);
+      assert.ok(!error.message.includes(root));
+      return true;
+    });
+  });
+
   test('concurrent instances publish one private key and decrypt after restart', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'nod-vault-key-'));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -8652,6 +8695,55 @@ async function notificationPage(t: import('node:test').TestContext) {
     },
   };
 }
+
+test('a dismissed computer problem comes back for another cause or after a recovery, always with a retry', async (t) => {
+  const f = await notificationPage(t);
+  const { ComputerNotice } = await import('../src/web/components/computer-notice.tsx');
+  let report: (status: unknown) => void = () => {};
+  const calls: string[] = [];
+  f.native({
+    protocolVersion: 1,
+    mode: 'local',
+    localRuntime: {
+      status: () => new Promise(() => {}),
+      subscribeStatus: (listener: (status: unknown) => void) => {
+        report = listener;
+        return () => {};
+      },
+      prepare: async () => void calls.push('retry'),
+      installWsl: async () => void calls.push('wsl'),
+    },
+  });
+  await f.render(f.createElement(ComputerNotice));
+  const show = (runtime: Record<string, unknown>) =>
+    f.act(async () => report({ phase: 'ready', runtime }));
+  const visible = () => Boolean(f.document.querySelector('aside'));
+  const dismiss = () => f.click(f.document.querySelectorAll('button').length - 1);
+  const wsl = {
+    phase: 'error',
+    message: 'Synthetic WSL failure 0x1',
+    failure: { code: 'NOD_WSL_REQUIRED' },
+    needsWsl: true,
+  };
+  await show(wsl);
+  await f.click(0);
+  await f.click(1);
+  assert.deepEqual(calls, ['wsl', 'retry']);
+  await dismiss();
+  assert.equal(visible(), false);
+  await show({ ...wsl, message: 'Synthetic WSL failure 0x2' });
+  assert.equal(visible(), false);
+  const stopped = { phase: 'error', message: 'Synthetic stop', reason: 'timeout' };
+  await show(stopped);
+  assert.equal(visible(), true);
+  await dismiss();
+  await show({ ...stopped, reason: 'no-space' });
+  assert.equal(visible(), true);
+  await dismiss();
+  await show({ phase: 'ready' });
+  await show({ ...stopped, reason: 'no-space' });
+  assert.equal(visible(), true);
+});
 
 async function notificationStep(f: Awaited<ReturnType<typeof notificationPage>>) {
   const { Notifications } = await import('../src/web/pages/onboarding/steps/notifications.tsx');
